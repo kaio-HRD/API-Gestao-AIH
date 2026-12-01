@@ -1,4 +1,25 @@
 services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gestao-aih
+    restart: unless-stopped
+
+    ports:
+      - "3000:3000"
+
+    environment:
+      NODE_ENV: production
+      LD_LIBRARY_PATH: /opt/oracle/instantclient
+      TZ: America/Campo_Grande
+
+    volumes:
+      - ./data:/app/data
+      - ./saida:/app/saida
+
+    networks:
+      - app-network
   db:
     image: postgres:16-alpine
     container_name: nir-postgres
@@ -21,3 +42,7 @@ services:
 
 volumes:
   nir_pgdata:
+
+networks:
+  app-network:
+    driver: bridge
