@@ -8,3 +8,4 @@ exports.create = asyncHandler(async (req, res) => send(res, await service.create
 exports.updateStatus = asyncHandler(async (req, res) =>
   send(res, await service.updateStatus(req.params.id, req.body.status)));
 exports.markDuplicate = asyncHandler(async (req, res) => send(res, await service.markDuplicate(req.params.id)));
+exports.teste = asyncHandler(async (req, res) => send(res, await service.teste()));
