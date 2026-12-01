@@ -13,13 +13,20 @@ services:
       NODE_ENV: production
       LD_LIBRARY_PATH: /opt/oracle/instantclient
       TZ: America/Campo_Grande
+      # host = nome do serviço (db), não localhost
+      DATABASE_URL: postgres://${POSTGRES_USER:-nir}:${POSTGRES_PASSWORD:-nir}@db:5432/${POSTGRES_DB:-nir}
 
     volumes:
       - ./data:/app/data
       - ./saida:/app/saida
 
+    depends_on:
+      db:
+        condition: service_healthy
+
     networks:
       - app-network
+
   db:
     image: postgres:16-alpine
     container_name: nir-postgres
@@ -27,6 +34,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-nir}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nir}
       POSTGRES_DB: ${POSTGRES_DB:-nir}
+      TZ: America/Campo_Grande
     ports:
       - "5432:5432"
     volumes:
@@ -39,6 +47,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - app-network
 
 volumes:
   nir_pgdata:
