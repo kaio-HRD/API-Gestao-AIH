@@ -16,4 +16,7 @@ module.exports = Object.freeze({
   DATABASE_URL: process.env.DATABASE_URL || '',
   CORS_ORIGIN: corsOrigin.includes('*') ? '*' : corsOrigin,
   API_PREFIX: '/api/',
+  ORACLE_CONNECT_STRING: process.env.ORACLE_CONNECT_STRING || '',
+  ORACLE_USER: process.env.ORACLE_USER || '',
+  ORACLE_PASSWORD: process.env.ORACLE_PASSWORD || ''
 });
