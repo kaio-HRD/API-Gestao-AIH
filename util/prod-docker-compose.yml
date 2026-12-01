@@ -1,0 +1,48 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gestao-aih
+    restart: unless-stopped
+
+    ports:
+      - "5500:3000"
+
+    environment:
+      NODE_ENV: production
+      LD_LIBRARY_PATH: /opt/oracle/instantclient
+      TZ: America/Campo_Grande
+
+    volumes:
+      - ./data:/app/data
+      - ./saida:/app/saida
+
+    networks:
+      - app-network
+  db:
+    image: postgres:16-alpine
+    container_name: nir-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nir}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nir}
+      POSTGRES_DB: ${POSTGRES_DB:-nir}
+    ports:
+      - "5432:5432"
+    volumes:
+      - nir_pgdata:/var/lib/postgresql/data
+      # Executados só na primeira inicialização do volume (ordem alfabética)
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nir} -d ${POSTGRES_DB:-nir}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nir_pgdata:
+
+networks:
+  app-network:
+    driver: bridge
