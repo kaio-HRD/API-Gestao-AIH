@@ -5,12 +5,14 @@ CREATE TABLE patients (
   id          serial       PRIMARY KEY,
   name        varchar(200) NOT NULL,
   cpf         char(11)     NOT NULL UNIQUE,
+  prontuario  varchar(20)  NOT NULL UNIQUE,
   birth_date  date         NOT NULL,
   mother_name varchar(200) NOT NULL,
-  service     varchar(120) NOT NULL,
+  -- service     varchar(120) NOT NULL,
   created_at  timestamptz  NOT NULL DEFAULT now(),
   updated_at  timestamptz  NOT NULL DEFAULT now(),
-  CONSTRAINT patients_cpf_digits CHECK (cpf ~ '^[0-9]{11}$')
+  CONSTRAINT patients_cpf_digits CHECK (cpf ~ '^[0-9]{11}$'),
+  CONSTRAINT patients_prontuario_unique UNIQUE (prontuario)
 );
 
 CREATE TABLE aihs (
@@ -21,18 +23,31 @@ CREATE TABLE aihs (
   specialty      varchar(120) NOT NULL,                    -- especialidade solicitante
   doctor         varchar(200) NOT NULL,                    -- médico solicitante
   requested_at   timestamptz  NOT NULL,                    -- data e hora da solicitação
-  cost           varchar(10)  NOT NULL,
   origin         varchar(20)  NOT NULL,
   status         varchar(30)  NOT NULL DEFAULT 'Novo sem tratativa',
   created_at     timestamptz  NOT NULL DEFAULT now(),      -- criação da AIH (timestamp completo)
   updated_at     timestamptz  NOT NULL DEFAULT now(),
   CONSTRAINT aihs_id_digits CHECK (id ~ '^[0-9]{11}$'),
-  CONSTRAINT aihs_cost_chk CHECK (cost IN ('Alto', 'Médio', 'Baixo')),
   CONSTRAINT aihs_origin_chk CHECK (origin IN ('Ambulatorial', 'Urgência')),
   CONSTRAINT aihs_status_chk CHECK (status IN (
     'Novo sem tratativa', 'Em tratativa pelo NIR', 'Pronto envio', 'Enviado ao CORE',
     'Aguardando regulação', 'AIH cancelada', 'AIH duplicada', 'Resolvida (urgência)'
   )),
+  -- Regra 5: "Resolvida (urgência)" só vale para origem Urgência (e urgência nasce resolvida, somente leitura)
+  CONSTRAINT aihs_urgencia_chk CHECK ((origin = 'Urgência') = (status = 'Resolvida (urgência)'))
+);
+
+
+CREATE TABLE procedures_hight_cost (
+  id             varchar(11)  PRIMARY KEY,
+  procedure      varchar(255) NOT NULL,
+  procedure_code varchar(14)  NOT NULL,                    -- SIGTAP, ex.: 04.07.03.002-6
+  cost           varchar(10)  NOT NULL,
+  high_cost     boolean      NOT NULL DEFAULT false,
+  created_at     timestamptz  NOT NULL DEFAULT now(),      -- criação da AIH (timestamp completo)
+  updated_at     timestamptz  NOT NULL DEFAULT now(),
+  CONSTRAINT procedures_hight_cust_id_digits CHECK (id ~ '^[0-9]{11}$'),
+  CONSTRAINT procedures_hight_cust_high_cost_chk CHECK (high_cost IN (true, false))
   -- Regra 5: "Resolvida (urgência)" só vale para origem Urgência (e urgência nasce resolvida, somente leitura)
   CONSTRAINT aihs_urgencia_chk CHECK ((origin = 'Urgência') = (status = 'Resolvida (urgência)'))
 );
@@ -45,6 +60,7 @@ CREATE TABLE exams (
   status     varchar(20)  NOT NULL DEFAULT 'Pendente',
   due_date   date,
   notes      text,
+  aih_id     varchar(11) REFERENCES aihs (id) ON DELETE RESTRICT,
   created_at timestamptz  NOT NULL DEFAULT now(),
   updated_at timestamptz  NOT NULL DEFAULT now(),
   CONSTRAINT exams_category_chk CHECK (category IN ('Imagem', 'Laboratorial', 'Não classificado')),
@@ -57,6 +73,7 @@ CREATE TABLE consultations (
   specialty  varchar(120) NOT NULL,
   status     varchar(20)  NOT NULL DEFAULT 'Pendente',
   notes      text,
+  aih_id     varchar(11) REFERENCES aihs (id) ON DELETE RESTRICT,
   created_at timestamptz  NOT NULL DEFAULT now(),
   updated_at timestamptz  NOT NULL DEFAULT now(),
   CONSTRAINT consultations_status_chk CHECK (status IN ('Pendente', 'Em acompanhamento', 'Concluída'))
@@ -74,6 +91,21 @@ CREATE TABLE contact_attempts (
   CONSTRAINT contact_reason_chk CHECK (reason IN ('Exames', 'Consulta', 'Cirurgia', 'Não informado')),
   CONSTRAINT contact_outcome_chk CHECK (outcome IN ('Atendeu', 'Não atendeu', 'Número inválido', 'Agendado', 'Não compareceu'))
 );
+
+CREATE TABLE checklist_aihs (
+  id         serial       PRIMARY KEY,
+  aih_id     varchar(11)  NOT NULL REFERENCES aihs (id) ON DELETE RESTRICT,
+  required_fild      boolean      NOT NULL,
+  required_fild_obs           varchar(255)      NOT NULL,
+  fild_22 boolean  NOT NULL,
+  fild_22_obs varchar(255)  NOT NULL,
+  opme boolean  NOT NULL,
+  opme_obs boolean  NOT NULL,
+  personal_document boolean  NOT NULL,
+  personal_document_obs varchar(255)  NOT NULL,
+  created_at timestamptz  NOT NULL DEFAULT now(),
+  updated_at timestamptz  NOT NULL DEFAULT now(),
+)
 
 -- Índices
 CREATE INDEX idx_aihs_status          ON aihs (status);
