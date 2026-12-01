@@ -10,6 +10,12 @@ const { findProcedureByCode, normalizeProcedureCode } = require('../utils/sigtap
 const { isUrgencia, isOpenOutpatient, duplicateKey } = require('./aihRules');
 const { getPatientOrFail, assertAihWritable } = require('./guards');
 
+const AIH_ID_REGEX = /^[0-9]{11}$/;
+const VALID_STATUSES = Object.values(AIH_STATUS);
+const VALID_ORIGINS = Object.values(ORIGIN);
+
+/* ----------------------------- helpers ----------------------------- */
+
 async function loadDuplicateSet() {
   const keys = await aihRepository.listDuplicateKeys(OPEN_AIH_CRITERIA);
   return new Set(keys.map((k) => duplicateKey(k.patientId, k.procedureCode)));
@@ -25,7 +31,6 @@ function toListItem(aih, dupSet) {
     procedure: aih.procedure,
     procedureCode: aih.procedureCode,
     specialty: aih.specialty,
-    cost: aih.cost,
     status: aih.status,
     createdAt: aih.createdAt,
     origin: aih.origin,
@@ -38,11 +43,64 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const startBound = (v) => (v && DATE_ONLY.test(v) ? `${v}T00:00:00.000Z` : v);
 const endBound = (v) => (v && DATE_ONLY.test(v) ? `${v}T23:59:59.999Z` : v);
 
+/** Procedimento vem do corpo ou, se omitido, da lista SIGTAP (ex.: 04.07.03.002-6). */
+function resolveProcedure(body) {
+  const known = findProcedureByCode(body.procedureCode);
+  const procedure = body.procedure || known?.name;
+  const procedureCode = known ? known.code : normalizeProcedureCode(body.procedureCode);
+
+  const details = [];
+  if (!procedure) {
+    details.push({ in: 'body', path: 'procedure', message: 'Informe o procedimento (código fora da lista SIGTAP)' });
+  }
+  if (!procedureCode || procedureCode.length > 14) {
+    details.push({ in: 'body', path: 'procedureCode', message: 'Código SIGTAP inválido (máx. 14 caracteres)' });
+  }
+  if (details.length) throw new ValidationError('Dados de entrada inválidos', details);
+
+  return { procedure, procedureCode };
+}
+
+function parseRequestedAt(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new ValidationError('Dados de entrada inválidos', [
+      { in: 'body', path: 'requestedAt', message: 'Data e hora da solicitação inválidas' },
+    ]);
+  }
+  return date.toISOString();
+}
+
+function assertCreateBody(body) {
+  const details = [];
+  if (!AIH_ID_REGEX.test(String(body.id ?? ''))) {
+    details.push({ in: 'body', path: 'id', message: 'O número da AIH deve ter exatamente 11 dígitos' });
+  }
+  if (!VALID_ORIGINS.includes(body.origin)) {
+    details.push({ in: 'body', path: 'origin', message: `Origem deve ser: ${VALID_ORIGINS.join(', ')}` });
+  }
+  if (!body.specialty || body.specialty.length > 120) {
+    details.push({ in: 'body', path: 'specialty', message: 'Especialidade obrigatória (máx. 120 caracteres)' });
+  }
+  if (!body.doctor || body.doctor.length > 200) {
+    details.push({ in: 'body', path: 'doctor', message: 'Médico obrigatório (máx. 200 caracteres)' });
+  }
+  if (body.procedure && body.procedure.length > 255) {
+    details.push({ in: 'body', path: 'procedure', message: 'Procedimento deve ter no máximo 255 caracteres' });
+  }
+  if (details.length) throw new ValidationError('Dados de entrada inválidos', details);
+}
+
+/* ------------------------------ queries ------------------------------ */
+
 async function list(query) {
   const { page, pageSize, sort, createdFrom, createdTo, ...rest } = query;
   const filters = { ...rest, createdFrom: startBound(createdFrom), createdTo: endBound(createdTo) };
+
+  // findAll faz JOIN com patients para trazer patientName
   const { items, total } = await aihRepository.findAll({ filters, sort, page, pageSize });
   const dupSet = await loadDuplicateSet();
+
   return { data: items.map((a) => toListItem(a, dupSet)), meta: buildMeta({ page, pageSize, total }) };
 }
 
@@ -59,6 +117,7 @@ async function getById(id) {
   if (!aih) throw new NotFoundError('AIH', id);
   const patient = await getPatientOrFail(aih.patientId);
   const dupSet = await loadDuplicateSet();
+
   return {
     data: {
       id: aih.id,
@@ -68,62 +127,75 @@ async function getById(id) {
       specialty: aih.specialty,
       procedure: aih.procedure,
       procedureCode: aih.procedureCode,
-      cost: aih.cost,
       origin: aih.origin,
       status: aih.status,
       createdAt: aih.createdAt,
+      updatedAt: aih.updatedAt,
       possibleDuplicate: possibleDuplicate(aih, dupSet),
       readOnly: isUrgencia(aih),
     },
   };
 }
 
-/** Procedimento e custo vêm do corpo ou, se omitidos, da lista SIGTAP. */
-function resolveProcedure(body) {
-  const known = findProcedureByCode(body.procedureCode);
-  const procedure = body.procedure || known?.name;
-  const cost = body.cost || known?.defaultCost;
-  const details = [];
-  if (!procedure) details.push({ in: 'body', path: 'procedure', message: 'Informe o procedimento (código fora da lista SIGTAP)' });
-  if (!cost) details.push({ in: 'body', path: 'cost', message: 'Informe o custo (código fora da lista SIGTAP)' });
-  if (details.length) throw new ValidationError('Dados de entrada inválidos', details);
-  return { procedure, cost, procedureCode: known ? known.code : normalizeProcedureCode(body.procedureCode) };
-}
+/* ------------------------------ commands ------------------------------ */
 
 async function create(body) {
+  assertCreateBody(body);
   await getPatientOrFail(body.patientId);
 
   if (await aihRepository.findById(body.id)) {
     throw new ConflictError('AIH_JA_EXISTE', `Já existe uma AIH com o número ${body.id}`, { aihId: body.id });
   }
 
-  const { procedure, cost, procedureCode } = resolveProcedure(body);
+  const { procedure, procedureCode } = resolveProcedure(body);
+  const requestedAt = parseRequestedAt(body.requestedAt);
 
-  const aih = await aihRepository.create({
-    id: body.id,
-    patientId: body.patientId,
-    procedure,
-    procedureCode,
-    specialty: body.specialty,
-    doctor: body.doctor,
-    requestedAt: new Date(body.requestedAt).toISOString(),
-    createdAt: new Date().toISOString(), // regra 6: sempre gerado pelo servidor
-    cost,
-    origin: body.origin,
-    // Regra 1: urgência já nasce resolvida e somente leitura. Regra 5: "Resolvida (urgência)" só para urgência.
-    status: body.origin === ORIGIN.URGENCIA ? AIH_STATUS.RESOLVIDA_URGENCIA : AIH_STATUS.NOVO_SEM_TRATATIVA,
-  });
+  let aih;
+  try {
+    // created_at e updated_at ficam por conta do DEFAULT now() do banco (regra 6)
+    aih = await aihRepository.create({
+      id: body.id,
+      patientId: body.patientId,
+      procedure,
+      procedureCode,
+      specialty: body.specialty,
+      doctor: body.doctor,
+      requestedAt,
+      origin: body.origin,
+      // Regra 1: urgência nasce resolvida e somente leitura.
+      // Regra 5 (aihs_urgencia_chk): "Resolvida (urgência)" <=> origem Urgência.
+      status: body.origin === ORIGIN.URGENCIA ? AIH_STATUS.RESOLVIDA_URGENCIA : AIH_STATUS.NOVO_SEM_TRATATIVA,
+    });
+  } catch (err) {
+    if (err.code === '23505') { // corrida na PK
+      throw new ConflictError('AIH_JA_EXISTE', `Já existe uma AIH com o número ${body.id}`, { aihId: body.id });
+    }
+    if (err.code === '23503') { // FK patient_id
+      throw new ValidationError('Dados de entrada inválidos', [
+        { in: 'body', path: 'patientId', message: 'Paciente não encontrado' },
+      ]);
+    }
+    throw err;
+  }
 
-  // Regra 2: já existe AIH aberta do mesmo paciente com o mesmo procedureCode? Cria mesmo assim e avisa.
+  // Regra 2: já existe AIH aberta do mesmo paciente e procedimento? Cria mesmo assim e avisa.
   let flagged = false;
   if (isOpenOutpatient(aih)) {
-    const sameProcedure = await aihRepository.findOpenByPatientAndProcedure(aih.patientId, aih.procedureCode, OPEN_AIH_CRITERIA);
+    const sameProcedure = await aihRepository.findOpenByPatientAndProcedure(
+      aih.patientId, aih.procedureCode, OPEN_AIH_CRITERIA,
+    );
     flagged = sameProcedure.some((a) => a.id !== aih.id);
   }
   return { data: aih, meta: { possibleDuplicate: flagged } };
 }
 
 async function updateStatus(id, status) {
+  if (!VALID_STATUSES.includes(status)) {
+    throw new ValidationError('Dados de entrada inválidos', [
+      { in: 'body', path: 'status', message: `Status deve ser um de: ${VALID_STATUSES.join(', ')}` },
+    ]);
+  }
+
   const aih = await aihRepository.findById(id);
   if (!aih) throw new NotFoundError('AIH', id);
 
@@ -138,7 +210,7 @@ async function updateStatus(id, status) {
     ], 'USE_DUPLICATE_ENDPOINT');
   }
   if (status === AIH_STATUS.RESOLVIDA_URGENCIA) {
-    // regra 5
+    // regra 5: aqui a AIH sempre é ambulatorial, pois urgência é barrada em assertAihWritable
     throw new ValidationError('"Resolvida (urgência)" só é válido para AIHs de origem Urgência', [
       { in: 'body', path: 'status', message: 'Status inválido para AIH ambulatorial' },
     ], 'STATUS_INVALIDO_PARA_ORIGEM');
