@@ -3,6 +3,7 @@ const controller = require('../controllers/aih.controller');
 const validate = require('../middlewares/validate');
 const schemas = require('../schemas/aih.schemas');
 
+router.get('/teste', controller.teste);
 router.get('/aihs', validate(schemas.list), controller.list);
 router.post('/aihs', validate(schemas.create), controller.create);
 router.get('/aihs/:id', validate(schemas.byId), controller.getById);
