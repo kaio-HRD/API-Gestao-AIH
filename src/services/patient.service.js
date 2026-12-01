@@ -1,0 +1,55 @@
+const { patientRepository, examRepository, consultationRepository } = require('../repositories');
+const { EXAM_STATUS, CONSULTATION_STATUS } = require('../constants');
+const { formatCpf } = require('../utils/text');
+const { buildMeta } = require('../utils/pagination');
+const { getPatientOrFail } = require('./guards');
+
+const toDto = (p) => ({ ...p, cpf: formatCpf(p.cpf) });
+
+async function list({ search, page, pageSize }) {
+  const { items, total } = await patientRepository.findAll({ search, page, pageSize });
+  return { data: items.map(toDto), meta: buildMeta({ page, pageSize, total }) };
+}
+
+async function getById(id) {
+  return { data: toDto(await getPatientOrFail(id)) };
+}
+
+function groupBy(items, statusMap) {
+  const out = {};
+  for (const [key, status] of Object.entries(statusMap)) out[key] = items.filter((i) => i.status === status);
+  return out;
+}
+
+const counts = (grouped) => Object.fromEntries(Object.entries(grouped).map(([k, v]) => [k, v.length]));
+
+/** Exames e consultas por situação: pendentes, em acompanhamento, concluídos. */
+async function summary(id) {
+  await getPatientOrFail(id);
+  const [exams, consultations] = await Promise.all([
+    examRepository.findByPatient(id),
+    consultationRepository.findByPatient(id),
+  ]);
+
+  const examGroups = groupBy(exams, {
+    pendentes: EXAM_STATUS.PENDENTE,
+    emAcompanhamento: EXAM_STATUS.EM_ACOMPANHAMENTO,
+    concluidos: EXAM_STATUS.CONCLUIDO,
+  });
+  const consultationGroups = groupBy(consultations, {
+    pendentes: CONSULTATION_STATUS.PENDENTE,
+    emAcompanhamento: CONSULTATION_STATUS.EM_ACOMPANHAMENTO,
+    concluidas: CONSULTATION_STATUS.CONCLUIDA,
+  });
+
+  return {
+    data: {
+      patientId: id,
+      counts: { exams: counts(examGroups), consultations: counts(consultationGroups) },
+      exams: examGroups,
+      consultations: consultationGroups,
+    },
+  };
+}
+
+module.exports = { list, getById, summary };

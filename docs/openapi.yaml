@@ -1,0 +1,1061 @@
+openapi: 3.0.3
+info:
+  title: NIR API
+  version: 1.0.0
+  description: |
+    API REST do **NIR – Núcleo Interno de Regulação**. Acompanha pacientes, **AIHs**
+    (Autorizações de Internação Hospitalar), exames, consultas e tentativas de contato do call center.
+
+    ## Convenções
+    - **Prefixo**: todas as rotas ficam sob `/api/`.
+    - **Sucesso**: `{ "data": ..., "meta": ... }` (`meta` é opcional). `DELETE` responde `204` sem corpo.
+    - **Erro**: `{ "error": { "code", "message", "details?" } }`. O campo `code` é estável e pode ser usado pelo cliente.
+    - **Validação** (Zod): `422 VALIDATION_ERROR`, com `details: [{ in, path, message }]`. JSON malformado: `400 INVALID_JSON`.
+    - **Paginação**: `page` (padrão 1) e `pageSize` (padrão 20, máximo 100; valores maiores são limitados a 100).
+    - **Autenticação**: ainda **não existe** (o middleware `auth` deixa tudo passar). Quando entrar, será token (JWT/OIDC) com perfis NIR, call center e leitura.
+    - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres`, as rotas de dados respondem `501 NOT_IMPLEMENTED` até os repositórios serem implementados.
+
+    ## Regras de negócio
+    1. **Urgência é somente leitura.** AIH de origem *Urgência* nasce como `Resolvida (urgência)` e não pode ser alterada.
+       Paciente que possui **apenas** AIHs de urgência também não aceita escrita (exames, consultas, contatos).
+       Erro: `409 AIH_URGENCIA_SOMENTE_LEITURA`.
+    2. **Possível duplicidade.** Ao criar uma AIH *ambulatorial aberta* para o mesmo paciente e o mesmo `procedureCode` de outra já aberta,
+       a AIH é criada normalmente e a resposta traz `meta.possibleDuplicate = true`. *AIH ambulatorial aberta* = origem `Ambulatorial`
+       e status diferente de `AIH duplicada` e `AIH cancelada`.
+    3. **Promoção automática.** Ao atualizar um exame ou consulta (`PATCH`), se o paciente não tiver mais exames nem consultas
+       `Pendente` (e tiver ao menos um exame registrado), suas AIHs ambulatoriais `Em tratativa pelo NIR` passam a `Pronto envio`.
+       As AIHs promovidas vêm em `meta.aihsPromovidas`.
+    4. **Limite de tentativas de contato** por motivo: Exames = 5, Consulta = 5, Cirurgia = 3, Não informado = sem limite.
+       Ao atingir o limite o registro é bloqueado (`409 LIMITE_TENTATIVAS`); a AIH **não** é cancelada automaticamente.
+    5. `Resolvida (urgência)` só é válido para AIHs de origem Urgência.
+    6. `createdAt` é sempre gerado pelo servidor.
+  contact:
+    name: Equipe NIR
+servers:
+  - url: http://localhost:3000/api
+    description: Desenvolvimento local
+tags:
+  - name: Saúde
+    description: Verificação de funcionamento da API.
+  - name: Dashboard
+    description: Indicadores agregados para o painel do NIR.
+  - name: Pacientes
+    description: Consulta de pacientes e resumos.
+  - name: AIHs
+    description: Ciclo de vida das AIHs (listar, criar, mudar status, marcar duplicada).
+  - name: Exames
+    description: Exames do paciente.
+  - name: Consultas
+    description: Consultas do paciente.
+  - name: Contatos
+    description: Tentativas de contato do call center e seus limites.
+  - name: Lookups
+    description: Listas de domínio (enums, especialidades, procedimentos SIGTAP).
+
+paths:
+  /health:
+    get:
+      tags: [Saúde]
+      summary: Saúde da API
+      operationId: getHealth
+      responses:
+        '200':
+          description: API no ar.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status: { type: string, example: ok }
+                      repository: { type: string, enum: [memory, postgres] }
+                      uptimeSeconds: { type: integer, example: 3600 }
+                      timestamp: { type: string, format: date-time }
+
+  /dashboard/aih-status:
+    get:
+      tags: [Dashboard]
+      summary: Contagem de AIHs por etapa
+      description: |
+        `reguladasCore` soma os status `Enviado ao CORE` e `Aguardando regulação`.
+      operationId: getDashboardAihStatus
+      responses:
+        '200':
+          description: Contagens.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      novas: { type: integer, description: "Status `Novo sem tratativa`." }
+                      emTratativas: { type: integer, description: "Status `Em tratativa pelo NIR`." }
+                      prontasEnvio: { type: integer, description: "Status `Pronto envio`." }
+                      reguladasCore: { type: integer, description: "`Enviado ao CORE` + `Aguardando regulação`." }
+
+  /dashboard/pending-exams:
+    get:
+      tags: [Dashboard]
+      summary: Exames pendentes por categoria
+      description: |
+        Considera apenas pacientes com **AIH ambulatorial aberta**. Cada paciente é contado uma vez.
+      operationId: getDashboardPendingExams
+      responses:
+        '200':
+          description: Contagens.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      imagem: { type: integer }
+                      laboratorial: { type: integer }
+                      naoClassificado: { type: integer }
+                      total: { type: integer }
+
+  /patients:
+    get:
+      tags: [Pacientes]
+      summary: Listar pacientes
+      operationId: listPatients
+      parameters:
+        - name: search
+          in: query
+          description: Busca por nome ou CPF (tolerante a acentos e maiúsculas).
+          schema: { type: string }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Página de pacientes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Patient' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{id}:
+    get:
+      tags: [Pacientes]
+      summary: Cabeçalho do paciente
+      operationId: getPatient
+      parameters:
+        - $ref: '#/components/parameters/PatientIdPath'
+      responses:
+        '200':
+          description: Paciente.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Patient' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{id}/summary:
+    get:
+      tags: [Pacientes]
+      summary: Resumo de exames e consultas por situação
+      description: Agrupa exames e consultas em pendentes, em acompanhamento e concluídos(as), com contagens.
+      operationId: getPatientSummary
+      parameters:
+        - $ref: '#/components/parameters/PatientIdPath'
+      responses:
+        '200':
+          description: Resumo.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PatientSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{id}/aihs:
+    get:
+      tags: [Pacientes, AIHs]
+      summary: AIHs do paciente
+      operationId: listPatientAihs
+      parameters:
+        - $ref: '#/components/parameters/PatientIdPath'
+      responses:
+        '200':
+          description: AIHs do paciente (sem paginação).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AihListItem' }
+                  meta: { $ref: '#/components/schemas/TotalMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs:
+    get:
+      tags: [AIHs]
+      summary: Listar AIHs
+      description: Busca, filtros, ordenação e paginação. Cada item traz `possibleDuplicate`.
+      operationId: listAihs
+      parameters:
+        - name: search
+          in: query
+          description: Texto livre (número da AIH, paciente, procedimento etc.).
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/AihStatus' }
+        - name: procedure
+          in: query
+          description: Filtro por procedimento.
+          schema: { type: string }
+        - name: specialty
+          in: query
+          description: Filtro por especialidade.
+          schema: { type: string }
+        - name: cost
+          in: query
+          schema: { $ref: '#/components/schemas/Cost' }
+        - name: origin
+          in: query
+          schema: { $ref: '#/components/schemas/Origin' }
+        - name: createdFrom
+          in: query
+          description: Início do período de criação. `YYYY-MM-DD` (início do dia, UTC) ou data e hora ISO 8601.
+          schema: { type: string, example: '2026-11-01' }
+        - name: createdTo
+          in: query
+          description: Fim do período de criação. `YYYY-MM-DD` (fim do dia, UTC) ou data e hora ISO 8601.
+          schema: { type: string, example: '2026-11-30' }
+        - name: sort
+          in: query
+          description: |
+            `campo` ou `campo:asc|desc` (asc por padrão quando o sentido é omitido).
+            Campos: `createdAt`, `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `cost`, `status`, `origin`.
+          schema:
+            type: string
+            default: 'createdAt:desc'
+            pattern: '^(createdAt|id|patient|procedure|procedureCode|specialty|cost|status|origin)(:(asc|desc))?$'
+            example: 'createdAt:desc'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Página de AIHs.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AihListItem' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [AIHs]
+      summary: Criar AIH
+      description: |
+        - `procedure` e `cost` são opcionais **se** `procedureCode` existir na lista SIGTAP (preenchidos a partir dela);
+          caso contrário são obrigatórios (`422`).
+        - Origem `Urgência` nasce `Resolvida (urgência)` e somente leitura; origem `Ambulatorial` nasce `Novo sem tratativa`.
+        - Se já houver AIH ambulatorial aberta do mesmo paciente com o mesmo procedimento, a AIH **é criada** e `meta.possibleDuplicate` vem `true`.
+        - `createdAt` é gerado pelo servidor.
+      operationId: createAih
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AihCreate' }
+            example:
+              id: '35260000020'
+              patientId: 5
+              procedureCode: '04.09.06.013-2'
+              specialty: Ginecologia
+              doctor: Dra. Teste
+              requestedAt: '2026-11-30T10:00:00Z'
+              origin: Ambulatorial
+      responses:
+        '201':
+          description: AIH criada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Aih' }
+                  meta:
+                    type: object
+                    properties:
+                      possibleDuplicate: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`AIH_JA_EXISTE` — já existe AIH com esse número."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{id}:
+    get:
+      tags: [AIHs]
+      summary: Cabeçalho completo da AIH
+      description: "`readOnly` é `true` para AIHs de urgência."
+      operationId: getAih
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      responses:
+        '200':
+          description: AIH.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AihDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{id}/status:
+    patch:
+      tags: [AIHs]
+      summary: Alterar status da AIH
+      description: |
+        Restrições:
+        - AIH de urgência é somente leitura (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        - AIH `duplicada` não muda mais de status (`409 AIH_DUPLICADA_IRREVERSIVEL`).
+        - `AIH duplicada` não pode ser definido aqui; use `POST /aihs/{id}/duplicate` (`422 USE_DUPLICATE_ENDPOINT`).
+        - `Resolvida (urgência)` não é válido para AIH ambulatorial (`422 STATUS_INVALIDO_PARA_ORIGEM`).
+      operationId: updateAihStatus
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { $ref: '#/components/schemas/AihStatus' }
+            example:
+              status: Em tratativa pelo NIR
+      responses:
+        '200':
+          description: AIH atualizada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Aih' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`AIH_URGENCIA_SOMENTE_LEITURA` ou `AIH_DUPLICADA_IRREVERSIVEL`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: "`VALIDATION_ERROR`, `USE_DUPLICATE_ENDPOINT` ou `STATUS_INVALIDO_PARA_ORIGEM`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /aihs/{id}/duplicate:
+    post:
+      tags: [AIHs]
+      summary: Marcar AIH como duplicada
+      description: |
+        Define o status `AIH duplicada`. **Irreversível**.
+        Não se aplica a AIH de urgência, já duplicada ou cancelada.
+      operationId: markAihDuplicate
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      responses:
+        '200':
+          description: AIH marcada como duplicada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Aih' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_JA_DUPLICADA` ou `AIH_CANCELADA_NAO_DUPLICAVEL`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{patientId}/exams:
+    get:
+      tags: [Exames]
+      summary: Listar exames do paciente
+      operationId: listExams
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+        - name: category
+          in: query
+          schema: { $ref: '#/components/schemas/ExamCategory' }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/ExamStatus' }
+      responses:
+        '200':
+          description: Exames.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Exam' }
+                  meta: { $ref: '#/components/schemas/TotalMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Exames]
+      summary: Criar exame
+      description: Bloqueado se o paciente tiver apenas AIHs de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      operationId: createExam
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamCreate' }
+            example:
+              name: Raio-X de tórax
+              category: Imagem
+      responses:
+        '201':
+          description: Exame criado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Exam' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /exams/{id}:
+    patch:
+      tags: [Exames]
+      summary: Atualizar exame
+      description: |
+        Informe ao menos um campo. Pode **promover AIHs** a `Pronto envio` (regra 3);
+        as promovidas vêm em `meta.aihsPromovidas`.
+      operationId: updateExam
+      parameters:
+        - $ref: '#/components/parameters/ExamIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExamUpdate' }
+            example:
+              status: Concluído
+      responses:
+        '200':
+          description: Exame atualizado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Exam' }
+                  meta: { $ref: '#/components/schemas/PromotionMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Exames]
+      summary: Remover exame
+      operationId: deleteExam
+      parameters:
+        - $ref: '#/components/parameters/ExamIdPath'
+      responses:
+        '204': { description: Removido (sem corpo). }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{patientId}/consultations:
+    get:
+      tags: [Consultas]
+      summary: Listar consultas do paciente
+      operationId: listConsultations
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      responses:
+        '200':
+          description: Consultas.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Consultation' }
+                  meta: { $ref: '#/components/schemas/TotalMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Consultas]
+      summary: Criar consulta
+      description: Bloqueado se o paciente tiver apenas AIHs de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      operationId: createConsultation
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConsultationCreate' }
+            example:
+              specialty: Cardiologia
+      responses:
+        '201':
+          description: Consulta criada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Consultation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /consultations/{id}:
+    patch:
+      tags: [Consultas]
+      summary: Atualizar consulta
+      description: |
+        Informe ao menos um campo. Pode **promover AIHs** a `Pronto envio` (regra 3);
+        as promovidas vêm em `meta.aihsPromovidas`.
+      operationId: updateConsultation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: ID da consulta.
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConsultationUpdate' }
+            example:
+              status: Concluída
+      responses:
+        '200':
+          description: Consulta atualizada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Consultation' }
+                  meta: { $ref: '#/components/schemas/PromotionMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{patientId}/contacts:
+    get:
+      tags: [Contatos]
+      summary: Listar tentativas de contato
+      operationId: listContacts
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      responses:
+        '200':
+          description: Tentativas de contato.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ContactAttempt' }
+                  meta: { $ref: '#/components/schemas/TotalMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Contatos]
+      summary: Registrar tentativa de contato
+      description: |
+        Valida o limite de tentativas por motivo (regra 4). Se `aihId` for informado, a AIH deve existir,
+        pertencer ao paciente e não ser de urgência. Ao atingir o limite responde `409 LIMITE_TENTATIVAS`
+        com `details.canCancelAih = true` (a AIH não é cancelada automaticamente).
+      operationId: createContact
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ContactCreate' }
+            example:
+              aihId: '35260000001'
+              reason: Exames
+              outcome: Não atendeu
+              notes: Sem resposta
+      responses:
+        '201':
+          description: Tentativa registrada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ContactAttempt' }
+                  meta:
+                    type: object
+                    properties:
+                      attempts: { $ref: '#/components/schemas/ContactLimit' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`LIMITE_TENTATIVAS` ou `AIH_URGENCIA_SOMENTE_LEITURA`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error:
+                  code: LIMITE_TENTATIVAS
+                  message: 'Limite de 5 tentativas de contato para "Exames" atingido. A AIH pode ser cancelada.'
+                  details:
+                    reason: Exames
+                    used: 5
+                    limit: 5
+                    remaining: 0
+                    reached: true
+                    canCancelAih: true
+                    aihId: '35260000001'
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /patients/{patientId}/contacts/limits:
+    get:
+      tags: [Contatos]
+      summary: Tentativas usadas e limite por motivo
+      operationId: getContactLimits
+      parameters:
+        - $ref: '#/components/parameters/PatientIdParam'
+      responses:
+        '200':
+          description: Uso por motivo.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      patientId: { type: integer }
+                      limits:
+                        type: array
+                        items: { $ref: '#/components/schemas/ContactLimit' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /lookups:
+    get:
+      tags: [Lookups]
+      summary: Listas de domínio
+      description: Status, custos, origens, especialidades, procedimentos SIGTAP, categorias e motivos. Use para popular filtros e formulários.
+      operationId: getLookups
+      responses:
+        '200':
+          description: Listas.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      aihStatuses: { type: array, items: { $ref: '#/components/schemas/AihStatus' } }
+                      costs: { type: array, items: { $ref: '#/components/schemas/Cost' } }
+                      origins: { type: array, items: { $ref: '#/components/schemas/Origin' } }
+                      specialties: { type: array, items: { type: string } }
+                      procedures:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            code: { type: string, example: '04.07.03.002-6' }
+                            name: { type: string, example: Colecistectomia }
+                            defaultCost: { $ref: '#/components/schemas/Cost' }
+                            specialty: { type: string }
+                      examCategories: { type: array, items: { $ref: '#/components/schemas/ExamCategory' } }
+                      examStatuses: { type: array, items: { $ref: '#/components/schemas/ExamStatus' } }
+                      consultationStatuses: { type: array, items: { $ref: '#/components/schemas/ConsultationStatus' } }
+                      contactReasons: { type: array, items: { $ref: '#/components/schemas/ContactReason' } }
+                      contactOutcomes: { type: array, items: { $ref: '#/components/schemas/ContactOutcome' } }
+
+components:
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSize:
+      name: pageSize
+      in: query
+      description: Itens por página. Máximo 100 (valores maiores são limitados).
+      schema: { type: integer, minimum: 1, default: 20, maximum: 100 }
+    PatientIdPath:
+      name: id
+      in: path
+      required: true
+      description: ID do paciente.
+      schema: { type: integer, minimum: 1 }
+    PatientIdParam:
+      name: patientId
+      in: path
+      required: true
+      description: ID do paciente.
+      schema: { type: integer, minimum: 1 }
+    AihIdPath:
+      name: id
+      in: path
+      required: true
+      description: Número da AIH (11 dígitos).
+      schema: { type: string, pattern: '^\d{11}$', example: '35260000001' }
+    ExamIdPath:
+      name: id
+      in: path
+      required: true
+      description: ID do exame.
+      schema: { type: integer, minimum: 1 }
+
+  responses:
+    NotFound:
+      description: "Recurso não encontrado (`NOT_FOUND`) ou rota inexistente (`ROUTE_NOT_FOUND`)."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: NOT_FOUND, message: Paciente 99 não encontrado(a) }
+    ValidationError:
+      description: Dados de entrada inválidos (`VALIDATION_ERROR`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Dados de entrada inválidos
+              details:
+                - { in: body, path: id, message: Número da AIH deve ter 11 dígitos }
+    ReadOnlyConflict:
+      description: "`AIH_URGENCIA_SOMENTE_LEITURA` — paciente possui apenas AIHs de urgência."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: AIH_URGENCIA_SOMENTE_LEITURA
+              message: O paciente possui apenas AIHs de urgência (somente leitura); alterações não são permitidas.
+              details: { patientId: 8 }
+
+  schemas:
+    # ---------- Enums ----------
+    AihStatus:
+      type: string
+      enum:
+        - Novo sem tratativa
+        - Em tratativa pelo NIR
+        - Pronto envio
+        - Enviado ao CORE
+        - Aguardando regulação
+        - AIH cancelada
+        - AIH duplicada
+        - Resolvida (urgência)
+    Cost:
+      type: string
+      enum: [Alto, Médio, Baixo]
+    Origin:
+      type: string
+      enum: [Ambulatorial, Urgência]
+    ExamCategory:
+      type: string
+      enum: [Imagem, Laboratorial, Não classificado]
+    ExamStatus:
+      type: string
+      enum: [Pendente, Em acompanhamento, Concluído]
+    ConsultationStatus:
+      type: string
+      enum: [Pendente, Em acompanhamento, Concluída]
+    ContactReason:
+      type: string
+      enum: [Exames, Consulta, Cirurgia, Não informado]
+    ContactOutcome:
+      type: string
+      enum: [Atendeu, Não atendeu, Número inválido, Agendado, Não compareceu]
+
+    # ---------- Envelopes ----------
+    PageMeta:
+      type: object
+      properties:
+        page: { type: integer, example: 1 }
+        pageSize: { type: integer, example: 20 }
+        total: { type: integer, example: 57 }
+        totalPages: { type: integer, example: 3 }
+    TotalMeta:
+      type: object
+      properties:
+        total: { type: integer }
+    PromotionMeta:
+      type: object
+      properties:
+        aihsPromovidas:
+          type: array
+          description: AIHs que passaram automaticamente de `Em tratativa pelo NIR` para `Pronto envio`.
+          items:
+            type: object
+            properties:
+              aihId: { type: string }
+              from: { $ref: '#/components/schemas/AihStatus' }
+              to: { $ref: '#/components/schemas/AihStatus' }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+            message: { type: string }
+            details:
+              description: Informação extra (lista de erros de validação ou objeto de contexto).
+
+    # ---------- Entidades ----------
+    Patient:
+      type: object
+      properties:
+        id: { type: integer, example: 1 }
+        name: { type: string }
+        cpf: { type: string, description: Formatado na resposta., example: '123.456.789-09' }
+        birthDate: { type: string, format: date }
+        motherName: { type: string }
+        service: { type: string }
+    PatientRef:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+    Aih:
+      type: object
+      properties:
+        id: { type: string, description: Número da AIH (11 dígitos)., example: '35260000001' }
+        patientId: { type: integer }
+        procedure: { type: string }
+        procedureCode: { type: string, description: Código SIGTAP., example: '04.07.03.002-6' }
+        specialty: { type: string }
+        doctor: { type: string }
+        requestedAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time, description: Gerado pelo servidor. }
+        cost: { $ref: '#/components/schemas/Cost' }
+        origin: { $ref: '#/components/schemas/Origin' }
+        status: { $ref: '#/components/schemas/AihStatus' }
+    AihListItem:
+      type: object
+      properties:
+        id: { type: string }
+        patient: { $ref: '#/components/schemas/PatientRef' }
+        procedure: { type: string }
+        procedureCode: { type: string }
+        specialty: { type: string }
+        cost: { $ref: '#/components/schemas/Cost' }
+        status: { $ref: '#/components/schemas/AihStatus' }
+        createdAt: { type: string, format: date-time }
+        origin: { $ref: '#/components/schemas/Origin' }
+        possibleDuplicate:
+          type: boolean
+          description: AIH ambulatorial aberta com outra do mesmo paciente e mesmo código de procedimento.
+    AihDetail:
+      type: object
+      properties:
+        id: { type: string }
+        patient: { $ref: '#/components/schemas/PatientRef' }
+        doctor: { type: string }
+        requestedAt: { type: string, format: date-time }
+        specialty: { type: string }
+        procedure: { type: string }
+        procedureCode: { type: string }
+        cost: { $ref: '#/components/schemas/Cost' }
+        origin: { $ref: '#/components/schemas/Origin' }
+        status: { $ref: '#/components/schemas/AihStatus' }
+        createdAt: { type: string, format: date-time }
+        possibleDuplicate: { type: boolean }
+        readOnly: { type: boolean, description: "`true` para AIH de urgência." }
+    AihCreate:
+      type: object
+      additionalProperties: false
+      required: [id, patientId, procedureCode, specialty, doctor, requestedAt, origin]
+      properties:
+        id: { type: string, pattern: '^\d{11}$', description: Número da AIH (11 dígitos)., example: '35260000020' }
+        patientId: { type: integer, minimum: 1 }
+        procedureCode:
+          type: string
+          description: Código SIGTAP (`NN.NN.NN.NNN-N`; pontos e hífen opcionais).
+          example: '04.07.03.002-6'
+        procedure:
+          type: string
+          maxLength: 255
+          description: Opcional se o código existir na lista SIGTAP.
+        cost:
+          allOf: [{ $ref: '#/components/schemas/Cost' }]
+          description: Opcional se o código existir na lista SIGTAP.
+        specialty: { type: string, maxLength: 120 }
+        doctor: { type: string, maxLength: 200 }
+        requestedAt: { type: string, format: date-time, description: ISO 8601 com fuso. }
+        origin: { $ref: '#/components/schemas/Origin' }
+    Exam:
+      type: object
+      properties:
+        id: { type: integer }
+        patientId: { type: integer }
+        name: { type: string }
+        category: { $ref: '#/components/schemas/ExamCategory' }
+        status: { $ref: '#/components/schemas/ExamStatus' }
+        dueDate: { type: string, format: date, nullable: true }
+        notes: { type: string, nullable: true }
+    ExamCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        category:
+          allOf: [{ $ref: '#/components/schemas/ExamCategory' }]
+          default: Não classificado
+        status:
+          allOf: [{ $ref: '#/components/schemas/ExamStatus' }]
+          default: Pendente
+        dueDate: { type: string, format: date }
+        notes: { type: string, maxLength: 2000 }
+    ExamUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        category: { $ref: '#/components/schemas/ExamCategory' }
+        status: { $ref: '#/components/schemas/ExamStatus' }
+        dueDate: { type: string, format: date, nullable: true }
+        notes: { type: string, maxLength: 2000, nullable: true }
+    Consultation:
+      type: object
+      properties:
+        id: { type: integer }
+        patientId: { type: integer }
+        specialty: { type: string }
+        status: { $ref: '#/components/schemas/ConsultationStatus' }
+        notes: { type: string, nullable: true }
+    ConsultationCreate:
+      type: object
+      additionalProperties: false
+      required: [specialty]
+      properties:
+        specialty: { type: string, minLength: 1, maxLength: 120 }
+        status:
+          allOf: [{ $ref: '#/components/schemas/ConsultationStatus' }]
+          default: Pendente
+        notes: { type: string, maxLength: 2000 }
+    ConsultationUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        specialty: { type: string, minLength: 1, maxLength: 120 }
+        status: { $ref: '#/components/schemas/ConsultationStatus' }
+        notes: { type: string, maxLength: 2000, nullable: true }
+    ContactAttempt:
+      type: object
+      properties:
+        id: { type: integer }
+        patientId: { type: integer }
+        aihId: { type: string, nullable: true }
+        reason: { $ref: '#/components/schemas/ContactReason' }
+        outcome: { $ref: '#/components/schemas/ContactOutcome' }
+        notes: { type: string }
+        createdAt: { type: string, format: date-time }
+    ContactCreate:
+      type: object
+      additionalProperties: false
+      required: [reason, outcome]
+      properties:
+        aihId: { type: string, pattern: '^\d{11}$', description: AIH relacionada (opcional; deve ser do paciente e não ser de urgência). }
+        reason: { $ref: '#/components/schemas/ContactReason' }
+        outcome: { $ref: '#/components/schemas/ContactOutcome' }
+        notes: { type: string, maxLength: 2000, default: '' }
+    ContactLimit:
+      type: object
+      properties:
+        reason: { $ref: '#/components/schemas/ContactReason' }
+        used: { type: integer, description: Tentativas já registradas. }
+        limit: { type: integer, nullable: true, description: "Máximo permitido (`null` = sem limite)." }
+        remaining: { type: integer, nullable: true }
+        reached: { type: boolean }
+    PatientSummary:
+      type: object
+      properties:
+        patientId: { type: integer }
+        counts:
+          type: object
+          properties:
+            exams:
+              type: object
+              properties:
+                pendentes: { type: integer }
+                emAcompanhamento: { type: integer }
+                concluidos: { type: integer }
+            consultations:
+              type: object
+              properties:
+                pendentes: { type: integer }
+                emAcompanhamento: { type: integer }
+                concluidas: { type: integer }
+        exams:
+          type: object
+          properties:
+            pendentes: { type: array, items: { $ref: '#/components/schemas/Exam' } }
+            emAcompanhamento: { type: array, items: { $ref: '#/components/schemas/Exam' } }
+            concluidos: { type: array, items: { $ref: '#/components/schemas/Exam' } }
+        consultations:
+          type: object
+          properties:
+            pendentes: { type: array, items: { $ref: '#/components/schemas/Consultation' } }
+            emAcompanhamento: { type: array, items: { $ref: '#/components/schemas/Consultation' } }
+            concluidas: { type: array, items: { $ref: '#/components/schemas/Consultation' } }
