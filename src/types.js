@@ -1,7 +1,6 @@
 /**
  * Formatos de dados (JSDoc). Este arquivo só documenta; não exporta nada.
  *
- * @typedef {'Alto'|'Médio'|'Baixo'} Cost
  * @typedef {'Ambulatorial'|'Urgência'} Origin
  * @typedef {'Novo sem tratativa'|'Em tratativa pelo NIR'|'Pronto envio'|'Enviado ao CORE'|'Aguardando regulação'|'AIH cancelada'|'AIH duplicada'|'Resolvida (urgência)'} AihStatus
  * @typedef {'Imagem'|'Laboratorial'|'Não classificado'} ExamCategory
@@ -13,10 +12,10 @@
  * @typedef {Object} Patient
  * @property {number} id
  * @property {string} name
- * @property {string} cpf            11 dígitos, sem máscara (a API devolve formatado)
+ * @property {string} prontuario     chave de negócio (único)
+ * @property {string|null} cpf       11 dígitos, sem máscara (a API devolve formatado); opcional, NÃO é chave
  * @property {string} birthDate      YYYY-MM-DD
  * @property {string} motherName
- * @property {string} service
  *
  * @typedef {Object} Aih
  * @property {string} id             número da AIH, 11 dígitos
@@ -27,7 +26,7 @@
  * @property {string} doctor         médico solicitante
  * @property {string} requestedAt    ISO 8601 (data e hora da solicitação)
  * @property {string} createdAt      ISO 8601, gerado pelo servidor
- * @property {Cost} cost
+ * @property {boolean} highCost     procedimento de alto custo (procedures_hight_cost.high_cost; false se não cadastrado)
  * @property {Origin} origin
  * @property {AihStatus} status
  *
