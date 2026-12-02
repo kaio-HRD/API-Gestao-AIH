@@ -10,7 +10,8 @@ module.exports = {
     if (search) {
       const term = normalize(search);
       const digits = onlyDigits(search);
-      list = list.filter((p) => normalize(p.name).includes(term) || (digits && p.cpf.includes(digits)));
+      list = list.filter((p) => normalize(p.name).includes(term) ||
+        (digits && ((p.cpf ?? '').includes(digits) || p.prontuario.includes(digits))));
     }
     list = [...list].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
     return { items: store.clone(paginate(list, page, pageSize)), total: list.length };

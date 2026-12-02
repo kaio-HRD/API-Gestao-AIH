@@ -1,15 +1,20 @@
 const store = require('./store');
 const { normalize, onlyDigits } = require('../../utils/text');
 const { paginate } = require('../../utils/pagination');
+const { PROCEDURES } = require('../../constants');
+
+// No Postgres vem de LEFT JOIN procedures_hight_cost; aqui, da lista de procedimentos.
+const HIGH_COST_CODES = new Set(PROCEDURES.filter((p) => p.highCost).map((p) => p.code));
+const withHighCost = (a) => ({ ...a, highCost: HIGH_COST_CODES.has(a.procedureCode) });
 
 const patientName = (patientId) => store.patients.find((p) => p.id === patientId)?.name ?? '';
-const withPatient = (a) => ({ ...store.clone(a), patientName: patientName(a.patientId) });
+const withPatient = (a) => ({ ...withHighCost(store.clone(a)), patientName: patientName(a.patientId) });
 
 const isOpen = (a, { origin, excludeStatuses }) => a.origin === origin && !excludeStatuses.includes(a.status);
 
 function matches(a, f) {
   if (f.status && a.status !== f.status) return false;
-  if (f.cost && a.cost !== f.cost) return false;
+  if (f.highCost !== undefined && HIGH_COST_CODES.has(a.procedureCode) !== f.highCost) return false;
   if (f.origin && a.origin !== f.origin) return false;
   if (f.specialty && normalize(a.specialty) !== normalize(f.specialty)) return false;
   if (f.procedure && !normalize(a.procedure).includes(normalize(f.procedure))) return false;
@@ -36,7 +41,7 @@ const SORTERS = {
   procedure: (a, b) => a.procedure.localeCompare(b.procedure, 'pt-BR'),
   procedureCode: (a, b) => a.procedureCode.localeCompare(b.procedureCode),
   specialty: (a, b) => a.specialty.localeCompare(b.specialty, 'pt-BR'),
-  cost: (a, b) => a.cost.localeCompare(b.cost, 'pt-BR'),
+  highCost: (a, b) => Number(HIGH_COST_CODES.has(a.procedureCode)) - Number(HIGH_COST_CODES.has(b.procedureCode)),
   status: (a, b) => a.status.localeCompare(b.status, 'pt-BR'),
   origin: (a, b) => a.origin.localeCompare(b.origin, 'pt-BR'),
 };
@@ -56,20 +61,23 @@ module.exports = {
 
   async findById(id) {
     const found = store.aihs.find((a) => a.id === id);
-    return found ? store.clone(found) : null;
+    return found ? withHighCost(store.clone(found)) : null;
   },
 
   async findByPatient(patientId) {
     return store.aihs
       .filter((a) => a.patientId === patientId)
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      .map((a) => store.clone(a));
+      .map((a) => withHighCost(store.clone(a)));
   },
 
   async create(data) {
     // TODO(postgres): INSERT INTO aihs (...) VALUES (...) RETURNING *  (created_at = now() no banco)
-    store.aihs.push(store.clone(data));
-    return store.clone(data);
+    // Como o DEFAULT now() do banco: createdAt/updatedAt são do servidor
+    const now = new Date().toISOString();
+    const record = { ...store.clone(data), createdAt: now, updatedAt: now };
+    store.aihs.push(record);
+    return withHighCost(store.clone(record));
   },
 
   async updateStatus(id, status) {
@@ -77,7 +85,8 @@ module.exports = {
     const found = store.aihs.find((a) => a.id === id);
     if (!found) return null;
     found.status = status;
-    return store.clone(found);
+    found.updatedAt = new Date().toISOString();
+    return withHighCost(store.clone(found));
   },
 
   async countByStatus() {
@@ -112,6 +121,6 @@ module.exports = {
     // TODO(postgres): SELECT * FROM aihs WHERE patient_id = $1 AND procedure_code = $2 AND origin = $3 AND status <> ALL($4)
     return store.aihs
       .filter((a) => a.patientId === patientId && a.procedureCode === procedureCode && isOpen(a, criteria))
-      .map((a) => store.clone(a));
+      .map((a) => withHighCost(store.clone(a)));
   },
 };
