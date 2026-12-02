@@ -4,7 +4,7 @@ const { formatCpf } = require('../utils/text');
 const { buildMeta } = require('../utils/pagination');
 const { getPatientOrFail } = require('./guards');
 
-const toDto = (p) => ({ ...p, cpf: formatCpf(p.cpf) });
+const toDto = (p) => ({ ...p, cpf: p.cpf ? formatCpf(p.cpf) : null }); // cpf é opcional
 
 async function list({ search, page, pageSize }) {
   const { items, total } = await patientRepository.findAll({ search, page, pageSize });
