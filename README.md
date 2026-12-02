@@ -15,7 +15,7 @@ npm run dev              # node --watch src/server.js
 
 API em `http://localhost:3000/api/`. Teste de fumaça (sobe a app em porta aleatória e valida as regras): `npm run smoke`.
 
-### Com PostgreSQL (apenas o banco por enquanto)
+### Com PostgreSQL
 
 ```bash
 docker compose up -d     # PostgreSQL 16; aplica db/schema.sql e db/seed.sql na primeira subida
@@ -32,7 +32,7 @@ O `db/seed.sql` é **gerado** a partir do seed em memória (`npm run db:seed-sql
 4. Mantenha o **contrato** de `src/repositories/contracts.js`: mesmos nomes de método, mesmos formatos de retorno (camelCase, datas `YYYY-MM-DD`, timestamps ISO). No boot, `repositories/index.js` confere se a implementação tem todos os métodos.
 5. Rode `npm run smoke` com `REPOSITORY=postgres` (o smoke altera dados; use um banco de teste).
 
-Enquanto os stubs não forem implementados, `REPOSITORY=postgres` sobe normalmente, mas as rotas de dados respondem `501 NOT_IMPLEMENTED`.
+Os cinco repositórios Postgres (pacientes, AIHs, exames, consultas, contatos) estão implementados. `GET /aihs?highCost=true|false` filtra por alto custo; o campo vem de `LEFT JOIN procedures_hight_cost` pelo código do procedimento (sem linha na tabela = `false`).
 
 Pontos de atenção ao implementar:
 - `sort` nunca deve ser interpolado direto no SQL: mapeie campo → coluna por whitelist.
@@ -73,7 +73,7 @@ db/               schema.sql, seed.sql
 | GET | `/patients/:id` | Cabeçalho do paciente |
 | GET | `/patients/:id/summary` | Exames e consultas por situação |
 | GET | `/patients/:id/aihs` | AIHs do paciente |
-| GET | `/aihs` | Lista (`search`, `status`, `procedure`, `specialty`, `cost`, `origin`, `createdFrom`, `createdTo`, `page`, `pageSize`, `sort`) |
+| GET | `/aihs` | Lista (`search`, `status`, `procedure`, `specialty`, `highCost`, `origin`, `createdFrom`, `createdTo`, `page`, `pageSize`, `sort`) |
 | GET | `/aihs/:id` | Cabeçalho completo da AIH |
 | POST | `/aihs` | Cria AIH (`meta.possibleDuplicate`) |
 | PATCH | `/aihs/:id/status` | Altera status (`{ "status": "..." }`) |
@@ -90,7 +90,7 @@ db/               schema.sql, seed.sql
 | GET | `/patients/:patientId/contacts/limits` | Tentativas usadas e limite por motivo |
 | GET | `/lookups` | Status, custos, origens, especialidades, procedimentos SIGTAP, categorias |
 
-`sort` em `/aihs`: `campo` ou `campo:asc|desc`; campos: `createdAt` (padrão `createdAt:desc`), `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `cost`, `status`, `origin`. `createdFrom`/`createdTo` aceitam `YYYY-MM-DD` (dia inteiro, em UTC) ou data e hora ISO.
+`sort` em `/aihs`: `campo` ou `campo:asc|desc`; campos: `createdAt` (padrão `createdAt:desc`), `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `highCost`, `status`, `origin`. `createdFrom`/`createdTo` aceitam `YYYY-MM-DD` (dia inteiro, em UTC) ou data e hora ISO.
 
 ## Exemplos (curl)
 
@@ -105,7 +105,7 @@ curl $B/patients/1/summary
 # AIHs: busca, filtro, ordenação e paginação (possibleDuplicate vem em cada item)
 curl "$B/aihs?search=colecistectomia&status=Novo%20sem%20tratativa&sort=createdAt:desc&page=1&pageSize=10"
 
-# Criar AIH (procedure e cost saem da lista SIGTAP se omitidos; createdAt é do servidor)
+# Criar AIH (procedure sai da lista SIGTAP se omitido; highCost vem de procedures_hight_cost; createdAt é do servidor)
 curl -X POST $B/aihs -H 'content-type: application/json' -d '{
   "id": "35260000020", "patientId": 5, "procedureCode": "04.09.06.013-2",
   "specialty": "Ginecologia", "doctor": "Dra. Teste",
