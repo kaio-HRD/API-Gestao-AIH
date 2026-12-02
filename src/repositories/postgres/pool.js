@@ -1,5 +1,4 @@
 // Pool do "pg", criado sob demanda (só quando um repositório Postgres realmente consulta o banco).
-// Nesta versão nada chama getPool(); os stubs apenas lançam NotImplemented.
 let pool;
 
 function getPool() {
@@ -7,6 +6,8 @@ function getPool() {
     const { Pool } = require('pg');
     const env = require('../../config/env');
     pool = new Pool({ connectionString: env.DATABASE_URL });
+    // Sem este listener, um erro em conexão ociosa (queda do banco, restart) derruba o processo.
+    pool.on('error', (err) => console.error('[pg] erro em conexão ociosa:', err.message));
   }
   return pool;
 }

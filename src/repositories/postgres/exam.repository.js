@@ -1,47 +1,86 @@
-const { NotImplementedError } = require('../../utils/AppError');
-// const { getPool } = require('./pool');
+const { getPool } = require('./pool');
 
-/**
- * Stub. Contrato: ../contracts.js (ExamRepository).
- * @type {import('../contracts').ExamRepository}
- */
+const COLS = `id, patient_id, name, category, status, to_char(due_date, 'YYYY-MM-DD') AS due_date, notes`;
+
+const mapRow = (r) => r && ({
+  id: r.id,
+  patientId: r.patient_id,
+  name: r.name,
+  category: r.category,
+  status: r.status,
+  dueDate: r.due_date,
+  notes: r.notes,
+});
+
+// Whitelist camelCase -> coluna (o patch vem do cliente, já validado pelo Zod)
+const UPDATABLE = { name: 'name', category: 'category', status: 'status', dueDate: 'due_date', notes: 'notes' };
+
+/** @type {import('../contracts').ExamRepository} */
 module.exports = {
   async findById(id) {
-    // TODO: SELECT id, patient_id AS "patientId", name, category, status, due_date AS "dueDate", notes
-    //       FROM exams WHERE id = $1;   (due_date: devolver 'YYYY-MM-DD'; configure o parser de DATE do pg)
-    throw new NotImplementedError('examRepository.findById');
+    const { rows } = await getPool().query(`SELECT ${COLS} FROM exams WHERE id = $1`, [id]);
+    return mapRow(rows[0]) || null;
   },
 
   async findByPatient(patientId, { category, status } = {}) {
-    // TODO: SELECT ... FROM exams WHERE patient_id = $1
-    //         AND ($2::text IS NULL OR category = $2) AND ($3::text IS NULL OR status = $3) ORDER BY id;
-    throw new NotImplementedError('examRepository.findByPatient');
+    const { rows } = await getPool().query(
+      `SELECT ${COLS} FROM exams
+        WHERE patient_id = $1
+          AND ($2::text IS NULL OR category = $2)
+          AND ($3::text IS NULL OR status = $3)
+        ORDER BY id`,
+      [patientId, category ?? null, status ?? null],
+    );
+    return rows.map(mapRow);
   },
 
   async count(patientId, statuses) {
-    // TODO: SELECT count(*)::int FROM exams WHERE patient_id = $1 AND ($2::text[] IS NULL OR status = ANY($2));
-    throw new NotImplementedError('examRepository.count');
+    const { rows } = await getPool().query(
+      `SELECT count(*)::int AS n FROM exams
+        WHERE patient_id = $1 AND ($2::text[] IS NULL OR status = ANY($2::text[]))`,
+      [patientId, statuses ?? null],
+    );
+    return rows[0].n;
   },
 
   async countByCategory({ status, patientIds }) {
-    // TODO: SELECT category, count(*)::int AS count FROM exams
-    //       WHERE status = $1 AND patient_id = ANY($2::int[]) GROUP BY category;
-    throw new NotImplementedError('examRepository.countByCategory');
+    const { rows } = await getPool().query(
+      `SELECT category, count(*)::int AS count FROM exams
+        WHERE status = $1 AND patient_id = ANY($2::int[])
+        GROUP BY category`,
+      [status, patientIds],
+    );
+    return rows;
   },
 
   async create(data) {
-    // TODO: INSERT INTO exams (patient_id, name, category, status, due_date, notes) VALUES (...) RETURNING ...;
-    throw new NotImplementedError('examRepository.create');
+    const { rows } = await getPool().query(
+      `INSERT INTO exams (patient_id, name, category, status, due_date, notes)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING ${COLS}`,
+      [data.patientId, data.name, data.category, data.status, data.dueDate ?? null, data.notes ?? null],
+    );
+    return mapRow(rows[0]);
   },
 
   async update(id, patch) {
-    // TODO: montar UPDATE exams SET <apenas colunas presentes em patch>, updated_at = now() WHERE id = $1 RETURNING ...;
-    //       (mapear camelCase -> snake_case por whitelist)
-    throw new NotImplementedError('examRepository.update');
+    const sets = [];
+    const params = [id];
+    for (const [key, column] of Object.entries(UPDATABLE)) {
+      if (patch[key] === undefined) continue; // null é valor válido (limpar dueDate/notes)
+      params.push(patch[key]);
+      sets.push(`${column} = $${params.length}`);
+    }
+    if (!sets.length) return this.findById(id);
+    const { rows } = await getPool().query(
+      `UPDATE exams SET ${sets.join(', ')} WHERE id = $1 RETURNING ${COLS}`, // updated_at: trigger
+      params,
+    );
+    return mapRow(rows[0]) || null;
   },
 
   async remove(id) {
-    // TODO: DELETE FROM exams WHERE id = $1;  -> return rowCount > 0
-    throw new NotImplementedError('examRepository.remove');
+    const { rowCount } = await getPool().query('DELETE FROM exams WHERE id = $1', [id]);
+    return rowCount > 0;
   },
 };
