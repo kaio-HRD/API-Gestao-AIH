@@ -8,7 +8,7 @@
  * @property {(id: number) => Promise<import('../types').Patient|null>} findById
  *
  * @typedef {Object} AihRepository
- * @property {(q: {filters: {search?: string, status?: string, procedure?: string, specialty?: string, cost?: string, origin?: string, createdFrom?: string, createdTo?: string}, sort: {field: string, dir: 'asc'|'desc'}, page: number, pageSize: number}) => Promise<{items: import('../types').AihWithPatient[], total: number}>} findAll
+ * @property {(q: {filters: {search?: string, status?: string, procedure?: string, specialty?: string, highCost?: boolean, origin?: string, createdFrom?: string, createdTo?: string}, sort: {field: string, dir: 'asc'|'desc'}, page: number, pageSize: number}) => Promise<{items: import('../types').AihWithPatient[], total: number}>} findAll
  * @property {(id: string) => Promise<import('../types').Aih|null>} findById
  * @property {(patientId: number) => Promise<import('../types').Aih[]>} findByPatient   mais recentes primeiro
  * @property {(aih: import('../types').Aih) => Promise<import('../types').Aih>} create
