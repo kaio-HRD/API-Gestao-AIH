@@ -7,12 +7,14 @@ const seed = require('../src/repositories/memory/seed');
 const q = (v) => {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return String(v);
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
   return `'${String(v).replace(/'/g, "''")}'`;
 };
 
 const TABLES = [
-  { table: 'patients', rows: seed.patients, cols: { id: 'id', name: 'name', cpf: 'cpf', birth_date: 'birthDate', mother_name: 'motherName', service: 'service' }, serial: true },
-  { table: 'aihs', rows: seed.aihs, cols: { id: 'id', patient_id: 'patientId', procedure: 'procedure', procedure_code: 'procedureCode', specialty: 'specialty', doctor: 'doctor', requested_at: 'requestedAt', cost: 'cost', origin: 'origin', status: 'status', created_at: 'createdAt' } },
+  { table: 'patients', rows: seed.patients, cols: { id: 'id', prontuario: 'prontuario', name: 'name', cpf: 'cpf', birth_date: 'birthDate', mother_name: 'motherName' }, serial: true },
+  { table: 'procedures_hight_cost', rows: seed.procedures, cols: { procedure_code: 'procedureCode', procedure: 'procedure', high_cost: 'highCost' } },
+  { table: 'aihs', rows: seed.aihs, cols: { id: 'id', patient_id: 'patientId', procedure: 'procedure', procedure_code: 'procedureCode', specialty: 'specialty', doctor: 'doctor', requested_at: 'requestedAt', origin: 'origin', status: 'status', created_at: 'createdAt' } },
   { table: 'exams', rows: seed.exams, cols: { id: 'id', patient_id: 'patientId', name: 'name', category: 'category', status: 'status', due_date: 'dueDate', notes: 'notes' }, serial: true },
   { table: 'consultations', rows: seed.consultations, cols: { id: 'id', patient_id: 'patientId', specialty: 'specialty', status: 'status', notes: 'notes' }, serial: true },
   { table: 'contact_attempts', rows: seed.contacts, cols: { id: 'id', patient_id: 'patientId', aih_id: 'aihId', reason: 'reason', outcome: 'outcome', notes: 'notes', created_at: 'createdAt' }, serial: true },

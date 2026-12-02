@@ -56,6 +56,40 @@ test('pageSize acima de 100 é limitado', async () => {
   assert.equal(r.body.meta.pageSize, 100);
 });
 
+test('GET /aihs: highCost (alto custo) vem da tabela procedures_hight_cost', async () => {
+  const hi = await call('GET', '/aihs?highCost=true&pageSize=100');
+  assert.deepEqual(hi.body.data.map((a) => a.id).sort(), ['35260000003', '35260000006']);
+  assert.ok(hi.body.data.every((a) => a.highCost === true));
+  const lo = await call('GET', '/aihs?highCost=false&pageSize=100');
+  assert.equal(lo.body.meta.total, 7);
+  assert.ok(lo.body.data.every((a) => a.highCost === false));
+  assert.equal((await call('GET', '/aihs?highCost=talvez')).status, 422);
+  assert.equal((await call('GET', '/aihs/35260000003')).body.data.highCost, true);
+  assert.equal((await call('GET', '/aihs/35260000001')).body.data.highCost, false);
+});
+
+test('GET /aihs: ordenação (padrão createdAt desc, asc/desc, patient) e filtros', async () => {
+  const first = async (q) => (await call('GET', `/aihs?${q}`)).body.data[0].id;
+  assert.equal(await first('pageSize=100'), '35260000007'); // mais recente primeiro
+  assert.equal(await first('sort=createdAt:asc'), '35260000009'); // mais antiga primeiro
+  assert.equal(await first('sort=id:desc'), '35260000009');
+  assert.equal(await first('sort=patient:desc'), '35260000006'); // Raimundo
+  assert.equal(await first('sort=highCost:desc'), '35260000003'); // alto custo primeiro (desempate por id)
+  const ids = async (q) => (await call('GET', `/aihs?${q}`)).body.data.map((a) => a.id).sort();
+  assert.deepEqual(await ids('procedure=herniorrafia'), ['35260000002']);
+  assert.deepEqual(await ids('specialty=cirurgia%20geral'), ['35260000001', '35260000002', '35260000007']);
+  assert.deepEqual(await ids('search=jose'), ['35260000002']); // nome "José", sem acento
+  assert.deepEqual(await ids('search=0407030026'), ['35260000001', '35260000007']); // código SIGTAP só com dígitos
+});
+
+test('POST /aihs não aceita mais "cost" (alto custo vem do procedimento)', async () => {
+  const r = await call('POST', '/aihs', {
+    id: '35260000099', patientId: 1, procedureCode: '04.07.03.002-6', specialty: 'Cirurgia Geral',
+    doctor: 'Dr. Teste', requestedAt: '2026-11-30T10:00:00Z', origin: 'Ambulatorial', cost: 'Alto',
+  });
+  assert.equal(r.status, 422);
+});
+
 test('validação devolve 422 com details', async () => {
   const r = await call('GET', '/aihs?status=Qualquer');
   assert.equal(r.status, 422);
