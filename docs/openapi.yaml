@@ -229,9 +229,10 @@ paths:
           in: query
           description: Filtro por especialidade.
           schema: { type: string }
-        - name: cost
+        - name: highCost
           in: query
-          schema: { $ref: '#/components/schemas/Cost' }
+          description: "`true` = só procedimentos de alto custo; `false` = só os demais (tabela `procedures_hight_cost`)."
+          schema: { type: boolean }
         - name: origin
           in: query
           schema: { $ref: '#/components/schemas/Origin' }
@@ -247,11 +248,11 @@ paths:
           in: query
           description: |
             `campo` ou `campo:asc|desc` (asc por padrão quando o sentido é omitido).
-            Campos: `createdAt`, `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `cost`, `status`, `origin`.
+            Campos: `createdAt`, `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `highCost`, `status`, `origin`.
           schema:
             type: string
             default: 'createdAt:desc'
-            pattern: '^(createdAt|id|patient|procedure|procedureCode|specialty|cost|status|origin)(:(asc|desc))?$'
+            pattern: '^(createdAt|id|patient|procedure|procedureCode|specialty|highCost|status|origin)(:(asc|desc))?$'
             example: 'createdAt:desc'
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
@@ -272,8 +273,9 @@ paths:
       tags: [AIHs]
       summary: Criar AIH
       description: |
-        - `procedure` e `cost` são opcionais **se** `procedureCode` existir na lista SIGTAP (preenchidos a partir dela);
-          caso contrário são obrigatórios (`422`).
+        - `procedure` é opcional **se** `procedureCode` existir na lista SIGTAP (preenchido a partir dela);
+          caso contrário é obrigatório (`422`).
+        - Não há campo de custo na criação: `highCost` é derivado do procedimento (tabela `procedures_hight_cost`).
         - Origem `Urgência` nasce `Resolvida (urgência)` e somente leitura; origem `Ambulatorial` nasce `Novo sem tratativa`.
         - Se já houver AIH ambulatorial aberta do mesmo paciente com o mesmo procedimento, a AIH **é criada** e `meta.possibleDuplicate` vem `true`.
         - `createdAt` é gerado pelo servidor.
@@ -702,7 +704,6 @@ paths:
                     type: object
                     properties:
                       aihStatuses: { type: array, items: { $ref: '#/components/schemas/AihStatus' } }
-                      costs: { type: array, items: { $ref: '#/components/schemas/Cost' } }
                       origins: { type: array, items: { $ref: '#/components/schemas/Origin' } }
                       specialties: { type: array, items: { type: string } }
                       procedures:
@@ -712,7 +713,7 @@ paths:
                           properties:
                             code: { type: string, example: '04.07.03.002-6' }
                             name: { type: string, example: Colecistectomia }
-                            defaultCost: { $ref: '#/components/schemas/Cost' }
+                            highCost: { type: boolean }
                             specialty: { type: string }
                       examCategories: { type: array, items: { $ref: '#/components/schemas/ExamCategory' } }
                       examStatuses: { type: array, items: { $ref: '#/components/schemas/ExamStatus' } }
@@ -799,9 +800,6 @@ components:
         - AIH cancelada
         - AIH duplicada
         - Resolvida (urgência)
-    Cost:
-      type: string
-      enum: [Alto, Médio, Baixo]
     Origin:
       type: string
       enum: [Ambulatorial, Urgência]
@@ -865,10 +863,10 @@ components:
       properties:
         id: { type: integer, example: 1 }
         name: { type: string }
-        cpf: { type: string, description: Formatado na resposta., example: '123.456.789-09' }
+        cpf: { type: string, nullable: true, description: Opcional (não é chave). Formatado na resposta quando existe., example: '123.456.789-09' }
         birthDate: { type: string, format: date }
         motherName: { type: string }
-        service: { type: string }
+        prontuario: { type: string, description: Chave de negócio do paciente (único). }
     PatientRef:
       type: object
       properties:
@@ -885,7 +883,7 @@ components:
         doctor: { type: string }
         requestedAt: { type: string, format: date-time }
         createdAt: { type: string, format: date-time, description: Gerado pelo servidor. }
-        cost: { $ref: '#/components/schemas/Cost' }
+        highCost: { type: boolean, description: Procedimento de alto custo (tabela procedures_hight_cost). }
         origin: { $ref: '#/components/schemas/Origin' }
         status: { $ref: '#/components/schemas/AihStatus' }
     AihListItem:
@@ -896,7 +894,7 @@ components:
         procedure: { type: string }
         procedureCode: { type: string }
         specialty: { type: string }
-        cost: { $ref: '#/components/schemas/Cost' }
+        highCost: { type: boolean, description: Procedimento de alto custo (tabela procedures_hight_cost). }
         status: { $ref: '#/components/schemas/AihStatus' }
         createdAt: { type: string, format: date-time }
         origin: { $ref: '#/components/schemas/Origin' }
@@ -913,7 +911,7 @@ components:
         specialty: { type: string }
         procedure: { type: string }
         procedureCode: { type: string }
-        cost: { $ref: '#/components/schemas/Cost' }
+        highCost: { type: boolean, description: Procedimento de alto custo (tabela procedures_hight_cost). }
         origin: { $ref: '#/components/schemas/Origin' }
         status: { $ref: '#/components/schemas/AihStatus' }
         createdAt: { type: string, format: date-time }
@@ -933,9 +931,6 @@ components:
         procedure:
           type: string
           maxLength: 255
-          description: Opcional se o código existir na lista SIGTAP.
-        cost:
-          allOf: [{ $ref: '#/components/schemas/Cost' }]
           description: Opcional se o código existir na lista SIGTAP.
         specialty: { type: string, maxLength: 120 }
         doctor: { type: string, maxLength: 200 }
