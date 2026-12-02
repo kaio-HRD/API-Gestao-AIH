@@ -1,10 +1,10 @@
 const { z } = require('zod');
-const { AIH_STATUS_VALUES, COST_VALUES, ORIGIN_VALUES } = require('../constants');
+const { AIH_STATUS_VALUES, ORIGIN_VALUES } = require('../constants');
 const {
   intId, aihNumber, dateOnly, dateTime, sigtapCode, paginationQuery,
 } = require('./common');
 
-const SORT_FIELDS = ['createdAt', 'id', 'patient', 'procedure', 'procedureCode', 'specialty', 'cost', 'status', 'origin'];
+const SORT_FIELDS = ['createdAt', 'id', 'patient', 'procedure', 'procedureCode', 'specialty', 'highCost', 'status', 'origin'];
 
 /** "createdAt:desc" | "patient" (asc por padrão) -> { field, dir } */
 const sort = z
@@ -18,6 +18,9 @@ const sort = z
 
 const dateOrDateTime = z.union([dateOnly, dateTime]);
 
+/** ?highCost=true|false (query string chega como texto) -> boolean */
+const booleanQuery = z.enum(['true', 'false']).transform((v) => v === 'true');
+
 module.exports = {
   list: {
     query: z.object({
@@ -25,7 +28,7 @@ module.exports = {
       status: z.enum(AIH_STATUS_VALUES).optional(),
       procedure: z.string().trim().optional(),
       specialty: z.string().trim().optional(),
-      cost: z.enum(COST_VALUES).optional(),
+      highCost: booleanQuery.optional(),
       origin: z.enum(ORIGIN_VALUES).optional(),
       createdFrom: dateOrDateTime.optional(),
       createdTo: dateOrDateTime.optional(),
@@ -40,9 +43,8 @@ module.exports = {
         id: aihNumber,
         patientId: intId,
         procedureCode: sigtapCode,
-        // Opcionais quando o código existe na lista SIGTAP (preenchidos a partir dela)
+        // Opcional quando o código existe na lista SIGTAP (preenchido a partir dela)
         procedure: z.string().trim().min(1).max(255).optional(),
-        cost: z.enum(COST_VALUES).optional(),
         specialty: z.string().trim().min(1).max(120),
         doctor: z.string().trim().min(1).max(200),
         requestedAt: dateTime,
