@@ -11,8 +11,6 @@ const AIH_STATUS = Object.freeze({
   RESOLVIDA_URGENCIA: 'Resolvida (urgência)',
 });
 
-const COST = Object.freeze({ ALTO: 'Alto', MEDIO: 'Médio', BAIXO: 'Baixo' });
-
 const ORIGIN = Object.freeze({ AMBULATORIAL: 'Ambulatorial', URGENCIA: 'Urgência' });
 
 const EXAM_CATEGORY = Object.freeze({
@@ -52,7 +50,6 @@ const values = (o) => Object.freeze(Object.values(o));
 
 module.exports = {
   AIH_STATUS,
-  COST,
   ORIGIN,
   EXAM_CATEGORY,
   EXAM_STATUS,
@@ -60,7 +57,6 @@ module.exports = {
   CONTACT_REASON,
   CONTACT_OUTCOME,
   AIH_STATUS_VALUES: values(AIH_STATUS),
-  COST_VALUES: values(COST),
   ORIGIN_VALUES: values(ORIGIN),
   EXAM_CATEGORY_VALUES: values(EXAM_CATEGORY),
   EXAM_STATUS_VALUES: values(EXAM_STATUS),
