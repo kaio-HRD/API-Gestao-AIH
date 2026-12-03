@@ -1364,13 +1364,13 @@ components:
       in: path
       required: true
       description: Número da AIH (11 dígitos).
-      schema: { type: string, pattern: '^\d{11}$', example: '35260000001' }
+      # schema: { type: string, pattern: '^\d{11}$', example: '35260000001' }
     AihIdParam:
       name: aihId
       in: path
       required: true
       description: Número da AIH (1 a 11 dígitos).
-      schema: { type: string, pattern: '^\d{1,11}$', example: '35260000001' }
+      # schema: { type: string, pattern: '^\d{1,11}$', example: '35260000001' }
     ExamIdPath:
       name: id
       in: path
