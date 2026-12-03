@@ -86,8 +86,8 @@ test('dashboard aih-status', async () => {
 
 test('dashboard pending-exams ignora urgência e AIH cancelada/duplicada', async () => {
   const r = await call('GET', '/dashboard/pending-exams');
-  // Pendentes de pacientes com AIH aberta: Maria (US=Imagem), José (RX=Imagem), Carlos (Audiometria=Não classificado)
-  assert.deepEqual(r.body.data, { imagem: 2, laboratorial: 0, naoClassificado: 1, total: 3 });
+  // Pendentes de pacientes com AIH aberta: Maria (US=Imagem), José (RX=Imagem), Carlos (Audiometria=Outros)
+  assert.deepEqual(r.body.data, { imagem: 2, laboratorial: 0, outros: 1, total: 3 });
 });
 
 test('GET /aihs com paginação, filtro e possibleDuplicate', async () => {
