@@ -32,8 +32,8 @@ info:
     - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres` os dados vêm do PostgreSQL; as AIHs e pacientes são alimentados pela sincronização com o Oracle (MV) — ver `POST /aihs/sync`.
 
     ## Regras de negócio
-    1. **Urgência é somente leitura.** AIH de origem *Urgência* nasce como `Resolvida (urgência)` e não pode ser alterada.
-       Erro: `409 AIH_URGENCIA_SOMENTE_LEITURA`.
+    1. **Urgência e internação são somente leitura.** AIH de origem *Urgência* ou *Internação* nasce como `Resolvida (urgência)` e não pode ser alterada.
+       Erro: `409 AIH_URGENCIA_SOMENTE_LEITURA`. AIH com origem de internação indicam que o paciente foi internado sem que o medico solicitasse a AIH na urgência. O NIR não altera o status dessas AIHs, apenas visualiza.
     2. **Possível duplicidade.** Ao criar uma AIH *ambulatorial aberta* para o mesmo paciente e o mesmo `procedureCode` de outra já aberta,
        a AIH é criada normalmente e a resposta traz `meta.possibleDuplicate = true`. *AIH ambulatorial aberta* = origem `Ambulatorial`
        e status diferente de `AIH duplicada`, `AIH cancelada`, `Cirurgia executada` e `Cirurgia cancelada`.
@@ -448,7 +448,7 @@ paths:
         (`details`: `from`, `to`, `allowed`). Use `allowedNextStatuses` do `GET /aihs/{id}` para montar os botões.
 
         Restrições:
-        - AIH de urgência é somente leitura (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        - AIH de urgência e internação são somente leitura (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
         - AIH `duplicada` não muda mais de status (`409 AIH_DUPLICADA_IRREVERSIVEL`).
         - `AIH duplicada` não pode ser definido aqui; use `POST /aihs/{id}/duplicate` (`422 USE_DUPLICATE_ENDPOINT`).
         - `Resolvida (urgência)` não é válido para AIH ambulatorial (`422 STATUS_INVALIDO_PARA_ORIGEM`).
@@ -610,7 +610,7 @@ paths:
     post:
       tags: [Exames]
       summary: Criar exame na AIH
-      description: Bloqueado se a AIH for de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      description: Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
       operationId: createExam
       parameters:
         - $ref: '#/components/parameters/AihIdParam'
@@ -734,7 +734,7 @@ paths:
     post:
       tags: [Consultas]
       summary: Criar consulta na AIH
-      description: Bloqueado se a AIH for de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      description: Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
       operationId: createConsultation
       parameters:
         - $ref: '#/components/parameters/AihIdParam'
@@ -1424,14 +1424,14 @@ components:
               details:
                 - { in: body, path: id, message: Número da AIH deve ter 11 dígitos }
     ReadOnlyConflict:
-      description: "`AIH_URGENCIA_SOMENTE_LEITURA` — a AIH é de urgência."
+      description: "`AIH_URGENCIA_SOMENTE_LEITURA` — a AIH é de urgência ou internação."
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
           example:
             error:
               code: AIH_URGENCIA_SOMENTE_LEITURA
-              message: A AIH 35260000006 é de urgência e está em modo somente leitura (apenas consulta e histórico).
+              message: A AIH 35260000006 é de urgência ou internação e está em modo somente leitura (apenas consulta e histórico).
               details: { aihId: '35260000006' }
 
   schemas:
@@ -1507,7 +1507,7 @@ components:
       enum: [Ambulatorial, Urgência]
     ExamCategory:
       type: string
-      enum: [Imagem, Laboratorial, Não classificado]
+      enum: [Imagem, Laboratorial, outros]
     ExamStatus:
       type: string
       enum: [Pendente, Em acompanhamento, Concluído]
@@ -1607,6 +1607,7 @@ components:
         highCost: { type: boolean, description: Procedimento de alto custo (tabela procedures_hight_cost). }
         status: { $ref: '#/components/schemas/AihStatus' }
         createdAt: { type: string, format: date-time }
+        requestedAt: { type: string, format: date-time }
         origin: { $ref: '#/components/schemas/Origin' }
         possibleDuplicate:
           type: boolean
@@ -1668,7 +1669,7 @@ components:
         name: { type: string, minLength: 1, maxLength: 200 }
         category:
           allOf: [{ $ref: '#/components/schemas/ExamCategory' }]
-          default: Não classificado
+          default: outros
         status:
           allOf: [{ $ref: '#/components/schemas/ExamStatus' }]
           default: Pendente
