@@ -72,6 +72,27 @@
  * @property {string} createdAt
  * @property {string} updatedAt
  *
+ * @typedef {Object} Role
+ * @property {number} id
+ * @property {string} code           TI | ACESSO_TOTAL | PITSTOP | CALLCENTER | NIR
+ * @property {string} name
+ * @property {string|null} description
+ * @property {number} level          hierarquia: só gerencia usuários de perfil com level <= ao seu
+ * @property {boolean} isSystem
+ * @property {string[]} permissions  códigos (ex.: exams.write)
+ *
+ * @typedef {Object} User
+ * @property {number} id
+ * @property {string} name
+ * @property {string} username
+ * @property {{id: number, code: string, name: string, level: number}} role
+ * @property {boolean} active
+ * @property {boolean} mustChangePassword
+ * @property {string|null} lastLoginAt
+ * @property {string} createdAt
+ *
+ * @typedef {User & {passwordHash: string, permissions: string[]}} AuthUser
+ *
  * @typedef {Object} OpenAihCriteria
  * @property {Origin} origin
  * @property {AihStatus[]} excludeStatuses

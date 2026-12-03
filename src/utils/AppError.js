@@ -38,10 +38,16 @@ class UnauthorizedError extends AppError {
   }
 }
 
+class ForbiddenError extends AppError {
+  constructor(code = 'SEM_PERMISSAO', message = 'Você não tem permissão para esta ação', details) {
+    super(403, code, message, details);
+  }
+}
+
 class NotImplementedError extends AppError {
   constructor(what) {
     super(501, 'NOT_IMPLEMENTED', `Repositório PostgreSQL ainda não implementado: ${what}`);
   }
 }
 
-module.exports = { AppError, NotFoundError, ConflictError, ValidationError, UnauthorizedError, NotImplementedError };
+module.exports = { AppError, NotFoundError, ConflictError, ValidationError, UnauthorizedError, ForbiddenError, NotImplementedError };

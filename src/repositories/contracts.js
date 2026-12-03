@@ -48,6 +48,22 @@
  * @typedef {Object} ChecklistRepository   checklist (pit-stop): um por AIH
  * @property {(aihId: string) => Promise<import('../types').ChecklistAih|null>} findByAih
  * @property {(aihId: string, data: Omit<import('../types').ChecklistAih, 'id'|'aihId'|'createdAt'|'updatedAt'>) => Promise<import('../types').ChecklistAih>} upsert   cria ou substitui o checklist da AIH
+ *
+ * @typedef {Object} UserRepository   usuários (login). `findAuth*` incluem passwordHash e as permissões do perfil
+ * @property {(id: number) => Promise<import('../types').User|null>} findById
+ * @property {(id: number) => Promise<import('../types').AuthUser|null>} findAuthById
+ * @property {(username: string) => Promise<import('../types').AuthUser|null>} findAuthByUsername   sem diferenciar maiúsculas
+ * @property {(q?: {search?: string, roleId?: number, active?: boolean, maxLevel?: number}) => Promise<import('../types').User[]>} findAll
+ * @property {(data: {name: string, username: string, passwordHash: string, roleId: number, createdBy?: number}) => Promise<import('../types').User>} create   lança erro com code 23505 se o username já existe
+ * @property {(id: number, patch: {name?: string, roleId?: number, active?: boolean}, opts?: {lastActiveRole?: string}) => Promise<{user: import('../types').User|null, blocked: boolean}>} update   com lastActiveRole, atômico: blocked = true se deixaria o perfil sem usuário ativo
+ * @property {(id: number, passwordHash: string, mustChangePassword: boolean) => Promise<boolean>} setPassword
+ * @property {(id: number) => Promise<void>} touchLogin
+ *
+ * @typedef {Object} RoleRepository   perfis e suas permissões
+ * @property {() => Promise<import('../types').Role[]>} findAll   maior level primeiro
+ * @property {(id: number) => Promise<import('../types').Role|null>} findById
+ * @property {() => Promise<{id: number, code: string, description: string}[]>} listPermissions
+ * @property {(roleId: number, codes: string[]) => Promise<import('../types').Role|null>} setPermissions   substitui as permissões do perfil
  */
 
 /** Métodos exigidos por repositório (usado para validar as implementações no boot). */
@@ -61,6 +77,8 @@ const CONTRACT_METHODS = Object.freeze({
   consultationRepository: ['findById', 'findByAih', 'findByAihIds', 'count', 'create', 'update', 'remove'],
   contactRepository: ['findById', 'findByAih', 'countByReason', 'createWithinLimit', 'update', 'remove'],
   checklistRepository: ['findByAih', 'upsert'],
+  userRepository: ['findById', 'findAuthById', 'findAuthByUsername', 'findAll', 'create', 'update', 'setPassword', 'touchLogin'],
+  roleRepository: ['findAll', 'findById', 'listPermissions', 'setPermissions'],
 });
 
 module.exports = { CONTRACT_METHODS };

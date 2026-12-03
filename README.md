@@ -37,7 +37,7 @@ Os seis repositórios Postgres (pacientes, AIHs, exames, consultas, contatos, ch
 **Banco já existente?** O `db/schema.sql` só roda na primeira subida. Para atualizar um banco antigo (exames/consultas por AIH, responsável no contato, checklist único por AIH, contatos por AIH), rode **em ordem** e uma vez cada, de preferência após backup:
 `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_exames_consultas_por_aih_operador_checklist.sql` e depois
 `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/002_contatos_por_aih.sql` e, por fim,
-`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/003_agendamento_exames_consultas.sql` (remove `due_date`, cria `scheduled_at` e a regra de agendamento) e depois `.../004_status_aih_fluxo_e_agendamento_exame.sql` (novos status da AIH, renomeia os antigos e passa o agendamento do exame para data e hora).
+`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/003_agendamento_exames_consultas.sql` (remove `due_date`, cria `scheduled_at` e a regra de agendamento) e depois `.../004_status_aih_fluxo_e_agendamento_exame.sql` (novos status da AIH, renomeia os antigos e passa o agendamento do exame para data e hora) e depois `.../005_auth_perfis_usuarios.sql` (perfis, permissões e usuários; depois rode `npm run user:create-ti` para criar o primeiro TI).
 A migração liga os exames/consultas antigos à AIH ambulatorial aberta mais recente do paciente (avisa em `NOTICE` quem tem mais de uma AIH aberta, para conferência) e desfaz tudo se sobrar item sem AIH. A 002 faz o mesmo com os contatos (`aih_id` vira `NOT NULL` e `patient_id` sai da tabela). `GET /aihs?highCost=true|false` filtra por alto custo; o campo vem de `LEFT JOIN procedures_hight_cost` pelo código do procedimento (sem linha na tabela = `false`).
 
 Pontos de atenção ao implementar:
@@ -64,9 +64,10 @@ src/
   services/       regras de negócio
   repositories/   index.js (REPOSITORY=memory|postgres) · contracts.js · memory/ · postgres/
   schemas/        Zod (body, params, query)
-  middlewares/    errorHandler, validate, notFound, auth (vazio)
+  middlewares/    errorHandler, validate, notFound, auth (JWT + permissões)
   utils/          AppError, asyncHandler, paginação, texto, response
-db/               schema.sql, seed.sql
+db/               schema.sql, seed.sql, migrations/
+scripts/          smoke-test, create-admin (primeiro TI), sync-mock, seed
 ```
 
 ## Formato das respostas
@@ -149,7 +150,7 @@ curl -X PUT $B/aihs/35260000002/checklist -H 'content-type: application/json' \
 
 # Call center
 curl $B/aihs/35260000009/contacts/limits
-curl -X POST $B/aihs/35260000001/contacts -H 'content-type: application/json' -H 'x-user-id: u-42' -H 'x-user-name: Ana Souza' \
+curl -X POST $B/aihs/35260000001/contacts -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" \
   -d '{"reason":"Exames","outcome":"Não atendeu","notes":"Sem resposta"}'
 
 curl $B/lookups
@@ -178,11 +179,43 @@ curl $B/lookups
 - **"Concluído" na regra 3** agora exige tudo concluído: "Em acompanhamento" também bloqueia a promoção (`READINESS_BLOCKING_STATUSES` em `src/constants/rules.js`). Item novo não concluído numa AIH em "Pronto para envio" a devolve para "Em tratativa pelo NIR".
 - **Antigos "Enviado ao CORE" e "Aguardando regulação"** viraram "Enviado aguardando regulação" na migração 004. `reguladasCore` do dashboard = Enviado aguardando regulação + Aguardando agendamento.
 
-## Auth
+## Auth (login, perfis e permissões)
 
-Ainda não há verificação de credencial. `src/middlewares/auth.js` já preenche `req.user = { id, name }`, e o único uso hoje é gravar o **responsável pelo contato** (`operator` em `contact_attempts`):
+**Login:** `POST /api/auth/login` com `{ "username", "password" }` devolve um JWT (`HS256`). Todas as rotas, exceto `GET /health` e o login, exigem `Authorization: Bearer <token>`.
 
-- Fora de produção: lê `X-User-Id` / `X-User-Name` (para testar via curl/Swagger); sem eles, usa um operador de desenvolvimento. Esses cabeçalhos **não são confiáveis**.
-- Em produção: `req.user` fica `null` até a verificação do token (JWT/OIDC) entrar em `resolveUser`, e `POST /aihs/:aihId/contacts` responde `401 AUTENTICACAO_NECESSARIA`. As demais rotas seguem abertas.
-- Falta definir perfis (NIR, call center, leitura) e quem pode editar/excluir um contato de outro operador.
-# API---Gest-o-AIH
+```bash
+TOKEN=$(curl -s $B/auth/login -H 'content-type: application/json' -d '{"username":"admin","password":"..."}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).data.token')
+curl $B/aihs -H "authorization: Bearer $TOKEN"
+```
+
+**Primeiro uso (Postgres):**
+
+1. Rode a migration `db/migrations/005_auth_perfis_usuarios.sql` (banco novo: já vem no `schema.sql`).
+2. Defina `JWT_SECRET` no `.env` (**obrigatório em produção**, mín. 32 caracteres: `openssl rand -hex 48`).
+3. Crie o primeiro TI: `npm run user:create-ti -- --username admin --name "Administrador TI"` (sem `NIR_ADMIN_PASSWORD`, gera e mostra uma senha provisória; a troca é exigida no primeiro login).
+4. O TI cria os demais usuários em `POST /api/users` e eles trocam a senha provisória em `POST /api/auth/change-password`.
+
+Em `REPOSITORY=memory` (só desenvolvimento/teste) existem os usuários `ti`, `total`, `pitstop`, `callcenter` e `nir`, todos com a senha `Senha@123`. Em produção a memória não cria usuários.
+
+**Perfis** (todos consultam tudo; abaixo, quem altera):
+
+| Perfil | level | Pode alterar |
+|---|---|---|
+| TI | 100 | tudo, inclusive usuários e permissões (`roles.manage`) |
+| Acesso total | 90 | tudo, exceto `roles.manage` e usuários de TI |
+| PIT STOP | 10 | checklist |
+| Call center | 10 | contatos e **agendamento de exames** (`exams.schedule`) |
+| NIR | 10 | exames, consultas, cadastro de AIH, status manual da AIH e marcar duplicada |
+
+`POST /aihs/sync` fica só com TI e Acesso total. A matriz está na migration (fonte da verdade no Postgres) e espelhada em `src/constants/permissions.js` (repositório em memória): se mudar uma, mude a outra. TI altera as permissões de um perfil em `PUT /api/roles/:id/permissions` (o perfil TI é imutável).
+
+**Regras:**
+
+- **Hierarquia.** Um usuário só vê, cria, edita, inativa e redefine a senha de usuários de perfil com `level` menor ou igual ao seu (`403 HIERARQUIA_INSUFICIENTE`). Acesso total nunca mexe em TI.
+- **Inativar, não apagar.** `PATCH /users/:id { "active": false }`. Vale na hora: o usuário é lido do banco a cada requisição, e o mesmo vale para mudanças de perfil e de permissões.
+- **Último TI.** Não dá para inativar nem rebaixar o último TI ativo (`409 ULTIMO_TI_ATIVO`; a checagem é atômica no banco).
+- **Call center agenda o exame** (`exams.schedule`, sem `exams.write`): em `PATCH /exams/:id` só pode informar/alterar `scheduledAt` e passar o exame para "Em acompanhamento" (a data continua obrigatória). Não altera nome, categoria, observações, não remove a data, não volta para "Pendente", não conclui e não mexe em exame concluído. A regra está no service (`assertScheduleOnly`), não só na rota.
+- **Senha:** bcrypt (`BCRYPT_COST`, padrão 10), de 8 a 72 bytes. Senha provisória (criação e redefinição) obriga a troca antes de qualquer outra rota. Trocar ou redefinir a senha invalida os tokens antigos.
+- **Login:** mensagem igual para usuário inexistente e senha errada; 5 falhas em 15 min (mesmo login e IP) bloqueiam com `429`. O limitador é em memória (uma instância); com várias instâncias, troque por Redis/tabela.
+- **Responsável do contato** (`operator`) é o usuário do token. Os cabeçalhos `X-User-Id`/`X-User-Name` deixaram de existir.
+- Falta (fora do escopo): refresh token / logout com revogação por token, recuperação de senha por e-mail e log de auditoria de gestão de usuários.

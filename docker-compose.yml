@@ -11,6 +11,9 @@ services:
 
     environment:
       NODE_ENV: production
+      # obrigatório em produção (mín. 32 caracteres): defina no .env do servidor, ex.: openssl rand -hex 48
+      JWT_SECRET: ${JWT_SECRET:?defina JWT_SECRET no .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
       LD_LIBRARY_PATH: /opt/oracle/instantclient
       TZ: America/Campo_Grande
       # host = nome do serviço (db), não localhost

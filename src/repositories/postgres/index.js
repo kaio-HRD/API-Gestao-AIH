@@ -5,4 +5,6 @@ module.exports = {
   consultationRepository: require('./consultation.repository'),
   contactRepository: require('./contact.repository'),
   checklistRepository: require('./checklist.repository'),
+  userRepository: require('./user.repository'),
+  roleRepository: require('./role.repository'),
 };

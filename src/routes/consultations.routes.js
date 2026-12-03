@@ -1,12 +1,14 @@
 const router = require('express').Router();
 const controller = require('../controllers/consultation.controller');
 const validate = require('../middlewares/validate');
+const { requirePermission } = require('../middlewares/auth');
+const { PERM } = require('../constants/permissions');
 const schemas = require('../schemas/consultation.schemas');
 
-router.get('/aihs/:aihId/consultations', validate(schemas.list), controller.list);
-router.post('/aihs/:aihId/consultations', validate(schemas.create), controller.create);
-router.get('/consultations/:id', validate(schemas.byId), controller.getById);
-router.patch('/consultations/:id', validate(schemas.update), controller.update);
-router.delete('/consultations/:id', validate(schemas.byId), controller.remove);
+router.get('/aihs/:aihId/consultations', requirePermission(PERM.CONSULTATIONS_READ), validate(schemas.list), controller.list);
+router.post('/aihs/:aihId/consultations', requirePermission(PERM.CONSULTATIONS_WRITE), validate(schemas.create), controller.create);
+router.get('/consultations/:id', requirePermission(PERM.CONSULTATIONS_READ), validate(schemas.byId), controller.getById);
+router.patch('/consultations/:id', requirePermission(PERM.CONSULTATIONS_WRITE), validate(schemas.update), controller.update);
+router.delete('/consultations/:id', requirePermission(PERM.CONSULTATIONS_WRITE), validate(schemas.byId), controller.remove);
 
 module.exports = router;

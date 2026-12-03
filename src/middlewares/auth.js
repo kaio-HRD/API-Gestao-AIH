@@ -1,29 +1,33 @@
-const env = require('../config/env');
+const authService = require('../services/auth.service');
+const asyncHandler = require('../utils/asyncHandler');
+const { UnauthorizedError, ForbiddenError } = require('../utils/AppError');
 
 /**
- * Identifica quem está chamando a API e preenche `req.user = { id, name }` (ou `null`).
- * Hoje NÃO existe verificação de credencial: o middleware não bloqueia nenhuma rota. Só a gravação do
- * responsável pelo contato (POST /aihs/:aihId/contacts) exige `req.user` (401 se vier vazio).
- *
- * - Fora de produção: aceita os cabeçalhos `X-User-Id` / `X-User-Name` (para testar pelo Swagger/curl)
- *   e, sem eles, usa um operador de desenvolvimento. Esses cabeçalhos NÃO são confiáveis.
- * - Em produção: `req.user` fica `null` até a verificação real do token entrar em `resolveUser`
- *   (JWT/OIDC: validar assinatura e ler id, nome e perfil das claims).
+ * Exige `Authorization: Bearer <token>` (obtido em POST /auth/login) e preenche `req.user`:
+ * { id, name, username, role: {id, code, name, level}, permissions: string[], mustChangePassword }.
+ * O usuário é lido do banco a cada requisição: inativar ou mudar permissões vale na hora.
  */
-const DEV_USER = Object.freeze({ id: 'dev', name: 'Operador (desenvolvimento)' });
+const authenticate = asyncHandler(async (req, _res, next) => {
+  const match = /^Bearer\s+(\S+)$/i.exec(req.get('authorization') || '');
+  if (!match) throw new UnauthorizedError('TOKEN_AUSENTE', 'Informe o token no cabeçalho Authorization: Bearer <token>');
+  req.user = await authService.authenticate(match[1]);
+  next();
+});
 
-function resolveUser(req) {
-  if (env.NODE_ENV === 'production') {
-    // TODO: validar o token do cabeçalho Authorization e devolver { id, name } a partir das claims.
-    return null;
+/** Usuário com senha provisória só pode trocar a senha (POST /auth/change-password) e ver /auth/me. */
+function requirePasswordChanged(req, _res, next) {
+  if (req.user.mustChangePassword) {
+    return next(new ForbiddenError('SENHA_TROCA_OBRIGATORIA', 'Troque a senha provisória para continuar (POST /auth/change-password)'));
   }
-  const id = String(req.get('x-user-id') || '').trim().slice(0, 100);
-  const name = String(req.get('x-user-name') || '').trim().slice(0, 200);
-  if (id) return { id, name: name || id };
-  return DEV_USER;
+  return next();
 }
 
-module.exports = function auth(req, _res, next) {
-  req.user = resolveUser(req);
-  next();
-};
+/** Permite se o usuário tiver QUALQUER uma das permissões informadas. */
+function requirePermission(...codes) {
+  return (req, _res, next) => {
+    if (codes.some((c) => req.user.permissions.includes(c))) return next();
+    return next(new ForbiddenError('SEM_PERMISSAO', 'Seu perfil não tem permissão para esta ação', { required: codes }));
+  };
+}
+
+module.exports = { authenticate, requirePasswordChanged, requirePermission };

@@ -8,7 +8,6 @@ const YAML = require('yaml');
 const swaggerUi = require('swagger-ui-express');
 
 const env = require('./config/env');
-const auth = require('./middlewares/auth');
 const notFound = require('./middlewares/notFound');
 const errorHandler = require('./middlewares/errorHandler');
 const routes = require('./routes');
@@ -25,9 +24,8 @@ app.use(cors({ origin: env.CORS_ORIGIN }));
 app.use(express.json({ limit: '1mb' }));
 if (env.NODE_ENV !== 'test') app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
-// AUTH: quando houver autenticação, o middleware entra aqui, antes das rotas
-// (src/middlewares/auth.js está vazio). Se /health precisar ficar público, monte-o antes desta linha.
-app.use(env.API_PREFIX, auth, routes);
+// Autenticação e permissões ficam em src/routes/index.js (públicas: /health e /auth/login; o resto exige token).
+app.use(env.API_PREFIX, routes);
 
 app.use(notFound);
 app.use(errorHandler);

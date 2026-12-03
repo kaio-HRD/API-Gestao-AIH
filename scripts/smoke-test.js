@@ -11,7 +11,13 @@ const app = require('../src/app');
 const server = http.createServer(app).listen(0);
 const base = `http://127.0.0.1:${server.address().port}/api/`;
 
-async function call(method, path, body, headers = {}) {
+// Usuários de teste (um por perfil). Em memória já existem (src/repositories/memory/authStore.js);
+// no Postgres o smoke test os cria/redefine (senha comum) antes de rodar.
+const TEST_PASSWORD = 'Senha@123';
+const TEST_USERS = { ti: 'ti', total: 'total', pitstop: 'pitstop', callcenter: 'callcenter', nir: 'nir' };
+const auth = {}; // nome -> { headers, user }
+
+async function rawCall(method, path, body, headers = {}) {
   const res = await fetch(base + path, {
     method,
     headers: { 'content-type': 'application/json', ...headers },
@@ -19,6 +25,31 @@ async function call(method, path, body, headers = {}) {
   });
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+// Sem cabeçalho informado, chama como TI (acesso total). Para outro perfil: call(m, p, body, as('nir')).
+const call = (method, path, body, headers) => rawCall(method, path, body, headers ?? as('ti'));
+const as = (name) => auth[name].headers;
+const bearer = (token) => ({ authorization: `Bearer ${token}` });
+
+async function setupUsers() {
+  if (process.env.REPOSITORY === 'postgres') {
+    const { userRepository, roleRepository } = require('../src/repositories');
+    const { hashPassword } = require('../src/services/auth.service');
+    const roles = await roleRepository.findAll();
+    const codes = { ti: 'TI', total: 'ACESSO_TOTAL', pitstop: 'PITSTOP', callcenter: 'CALLCENTER', nir: 'NIR' };
+    for (const [username, code] of Object.entries(codes)) {
+      let u = await userRepository.findAuthByUsername(username);
+      if (!u) u = await userRepository.create({ name: `Teste ${code}`, username, passwordHash: await hashPassword(TEST_PASSWORD), roleId: roles.find((r) => r.code === code).id });
+      await userRepository.update(u.id, { active: true, roleId: roles.find((r) => r.code === code).id });
+      await userRepository.setPassword(u.id, await hashPassword(TEST_PASSWORD), false);
+    }
+  }
+  for (const username of Object.values(TEST_USERS)) {
+    const r = await rawCall('POST', '/auth/login', { username, password: TEST_PASSWORD }, {});
+    assert.equal(r.status, 200, `login de ${username} falhou: ${JSON.stringify(r.body)}`);
+    auth[username] = { headers: bearer(r.body.data.token), user: r.body.data.user };
+  }
 }
 
 const ALL_OK = { requiredField: true, field22: true, opme: true, personalDocument: true };
@@ -267,25 +298,25 @@ test('checklist (pit-stop): GET 404 antes, PUT cria e substitui, validação e u
 });
 
 test('contatos: registram o responsável (usuário logado)', async () => {
-  let r = await call('POST', '/aihs/35260000003/contacts',
-    { reason: 'Exames', outcome: 'Atendeu' }, { 'x-user-id': 'u-42', 'x-user-name': 'Ana Souza' });
+  const me = { id: String(auth.callcenter.user.id), name: auth.callcenter.user.name };
+  let r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu' }, as('callcenter'));
   assert.equal(r.status, 201);
-  assert.deepEqual(r.body.data.operator, { id: 'u-42', name: 'Ana Souza' });
+  assert.deepEqual(r.body.data.operator, me);
   const id = r.body.data.id;
-  assert.deepEqual((await call('GET', `/contacts/${id}`)).body.data.operator, { id: 'u-42', name: 'Ana Souza' });
-  assert.deepEqual((await call('GET', '/aihs/35260000003/contacts')).body.data[0].operator, { id: 'u-42', name: 'Ana Souza' });
+  assert.deepEqual((await call('GET', `/contacts/${id}`)).body.data.operator, me);
+  assert.deepEqual((await call('GET', '/aihs/35260000003/contacts')).body.data[0].operator, me);
 
-  // corrigir o resultado não troca o responsável
-  r = await call('PATCH', `/contacts/${id}`, { notes: 'corrigido' }, { 'x-user-id': 'outro' });
-  assert.deepEqual(r.body.data.operator, { id: 'u-42', name: 'Ana Souza' });
+  // corrigir o resultado (por outro usuário) não troca o responsável
+  r = await call('PATCH', `/contacts/${id}`, { notes: 'corrigido' }, as('total'));
+  assert.deepEqual(r.body.data.operator, me);
 
   // o responsável não vem do corpo
   r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu', operator: { id: 'x' } });
   assert.equal(r.status, 422);
 
-  // sem cabeçalhos, fora de produção: operador de desenvolvimento
-  r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu' });
-  assert.equal(r.body.data.operator.id, 'dev');
+  // cabeçalhos X-User-Id não valem mais: o responsável é o do token
+  r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu' }, { ...as('ti'), 'x-user-id': 'falso' });
+  assert.equal(r.body.data.operator.id, String(auth.ti.user.id));
 
   // registros antigos (seed) não têm responsável
   assert.equal((await call('GET', '/contacts/1')).body.data.operator, null);
@@ -606,8 +637,240 @@ test('fluxo manual: enviado -> liberado -> agendado -> cirurgia; transições fo
   assert.deepEqual(await next('35260000006'), []); // urgência
 });
 
+/* ------------------------- autenticação e permissões ------------------------- */
+
+test('auth: sem token 401; /health e login são públicos; token inválido 401', async () => {
+  let r = await rawCall('GET', '/aihs', undefined, {});
+  assert.equal(r.status, 401); assert.equal(r.body.error.code, 'TOKEN_AUSENTE');
+  assert.equal((await rawCall('GET', '/health', undefined, {})).status, 200);
+  r = await rawCall('GET', '/aihs', undefined, bearer('abc.def.ghi'));
+  assert.equal(r.status, 401); assert.equal(r.body.error.code, 'TOKEN_INVALIDO');
+  r = await rawCall('GET', '/aihs', undefined, { 'x-user-id': 'dev' }); // cabeçalhos de dev não existem mais
+  assert.equal(r.status, 401);
+});
+
+test('auth: login errado 401 genérico, 429 após 5 falhas, /auth/me sem hash', async () => {
+  let r = await rawCall('POST', '/auth/login', { username: 'ti', password: 'errada' }, {});
+  assert.equal(r.status, 401); assert.equal(r.body.error.code, 'CREDENCIAIS_INVALIDAS');
+  r = await rawCall('POST', '/auth/login', { username: 'naoexiste', password: 'qualquer' }, {});
+  assert.equal(r.status, 401); assert.equal(r.body.error.code, 'CREDENCIAIS_INVALIDAS'); // mesma resposta
+  for (let i = 0; i < 5; i += 1) { // 5 falhas liberam a resposta 401; a 6ª tentativa já é barrada
+    assert.equal((await rawCall('POST', '/auth/login', { username: 'forcabruta', password: 'x' }, {})).status, 401);
+  }
+  r = await rawCall('POST', '/auth/login', { username: 'forcabruta', password: 'x' }, {});
+  assert.equal(r.status, 429); assert.equal(r.body.error.code, 'MUITAS_TENTATIVAS');
+  assert.equal((await rawCall('POST', '/auth/login', { username: 'ti' }, {})).status, 422);
+
+  r = await call('GET', '/auth/me');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.role.code, 'TI');
+  assert.ok(r.body.data.permissions.includes('roles.manage'));
+  assert.equal(JSON.stringify(r.body).includes('password'), false);
+  assert.equal((await rawCall('POST', '/auth/login', { username: 'TI', password: TEST_PASSWORD }, {})).status, 200); // login sem diferenciar maiúsculas
+});
+
+test('permissões: matriz por perfil (403 x liberado)', async () => {
+  // [metodo, caminho, corpo, perfis que PODEM]. Corpo vazio/ids inexistentes: o que passa da permissão cai em 422/404, nunca grava.
+  const ALL = ['ti', 'total', 'pitstop', 'callcenter', 'nir'];
+  const READ = ALL;
+  const rows = [
+    ['GET', '/dashboard/aih-status', undefined, READ],
+    ['GET', '/patients', undefined, READ],
+    ['GET', '/aihs', undefined, READ],
+    ['GET', '/aihs/35260000001/exams', undefined, READ],
+    ['GET', '/aihs/35260000001/consultations', undefined, READ],
+    ['GET', '/aihs/35260000001/contacts', undefined, READ],
+    ['GET', '/aihs/35260000002/checklist', undefined, READ],
+    ['GET', '/lookups', undefined, READ],
+    ['POST', '/aihs', {}, ['ti', 'total', 'nir']],
+    ['PATCH', '/aihs/99999999999/status', { status: 'AIH cancelada' }, ['ti', 'total', 'nir']],
+    ['POST', '/aihs/99999999999/duplicate', undefined, ['ti', 'total', 'nir']],
+    ['PUT', '/aihs/99999999999/checklist', {}, ['ti', 'total', 'pitstop']],
+    ['POST', '/aihs/35260000001/exams', {}, ['ti', 'total', 'nir']],
+    ['DELETE', '/exams/999999', undefined, ['ti', 'total', 'nir']],
+    ['PATCH', '/exams/999999', {}, ['ti', 'total', 'nir', 'callcenter']], // callcenter: só agenda (regra no service)
+    ['POST', '/aihs/35260000001/consultations', {}, ['ti', 'total', 'nir']],
+    ['DELETE', '/consultations/999999', undefined, ['ti', 'total', 'nir']],
+    ['POST', '/aihs/35260000001/contacts', {}, ['ti', 'total', 'callcenter']],
+    ['DELETE', '/contacts/999999', undefined, ['ti', 'total', 'callcenter']],
+    ['GET', '/users', undefined, ['ti', 'total']],
+    ['GET', '/roles', undefined, ['ti', 'total']],
+    ['GET', '/permissions', undefined, ['ti']],
+    ['PUT', '/roles/999999/permissions', { permissions: [] }, ['ti']],
+  ];
+  for (const [method, path, body, allowed] of rows) {
+    for (const role of ALL) {
+      const r = await call(method, path, body, as(role));
+      const denied = r.status === 403;
+      assert.equal(denied, !allowed.includes(role), `${role} ${method} ${path}: status ${r.status} ${JSON.stringify(r.body?.error ?? '')}`);
+    }
+  }
+  // O sync com o Oracle é só de TI e Acesso total (aqui só confere quem é barrado; não dispara o sync)
+  for (const role of ['pitstop', 'callcenter', 'nir']) {
+    assert.equal((await call('POST', '/aihs/sync', {}, as(role))).status, 403);
+  }
+});
+
+test('call center agenda exame: só data e "Em acompanhamento"; o resto é do NIR', async () => {
+  // NIR cadastra um exame pendente (AIH 35260000008: ambulatorial)
+  let r = await call('POST', '/aihs/35260000008/exams', { name: 'Hemograma completo', category: 'Laboratorial' }, as('nir'));
+  assert.equal(r.status, 201);
+  const id = r.body.data.id;
+  const cc = (patch) => call('PATCH', `/exams/${id}`, patch, as('callcenter'));
+
+  r = await cc({ name: 'Outro nome' });
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'CAMPO_SEM_PERMISSAO');
+  assert.equal((await cc({ notes: 'obs' })).status, 403);
+  r = await cc({ status: 'Em acompanhamento' }); // sem data: não pode
+  assert.equal(r.status, 422); assert.equal(r.body.error.code, 'AGENDAMENTO_OBRIGATORIO');
+  r = await cc({ status: 'Concluído', scheduledAt: '2026-12-10T14:00:00Z' }); // concluir é do NIR
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'STATUS_SEM_PERMISSAO');
+  r = await cc({ scheduledAt: null });
+  assert.equal(r.status, 403);
+
+  r = await cc({ status: 'Em acompanhamento', scheduledAt: '2026-12-10T14:00:00Z' }); // opção (a)
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.status, 'Em acompanhamento');
+  assert.equal(r.body.data.scheduledAt, '2026-12-10T14:00:00.000Z');
+  assert.equal(r.body.data.name, 'Hemograma completo');
+
+  r = await cc({ scheduledAt: '2026-12-12T09:00:00Z' }); // reagendar
+  assert.equal(r.status, 200); assert.equal(r.body.data.scheduledAt, '2026-12-12T09:00:00.000Z');
+  assert.equal((await cc({ status: 'Pendente' })).status, 403); // não volta para Pendente
+
+  // NIR conclui; depois disso o call center não mexe mais
+  assert.equal((await call('PATCH', `/exams/${id}`, { status: 'Concluído' }, as('nir'))).status, 200);
+  r = await cc({ scheduledAt: '2026-12-20T09:00:00Z' });
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'EXAME_CONCLUIDO_SEM_PERMISSAO');
+
+  // NIR edita o exame inteiro; call center não cria nem apaga
+  assert.equal((await call('PATCH', `/exams/${id}`, { name: 'Hemograma' }, as('nir'))).status, 200);
+  assert.equal((await call('POST', '/aihs/35260000008/exams', { name: 'x' }, as('callcenter'))).status, 403);
+  assert.equal((await call('DELETE', `/exams/${id}`, undefined, as('callcenter'))).status, 403);
+});
+
+test('usuários: hierarquia (Acesso total não mexe em TI), senha provisória e inativação', async () => {
+  const roles = (await call('GET', '/roles')).body.data;
+  const role = (code) => roles.find((x) => x.code === code);
+  assert.equal(roles.length, 5);
+  const totalRoles = (await call('GET', '/roles', undefined, as('total'))).body.data.map((x) => x.code);
+  assert.deepEqual(totalRoles.sort(), ['ACESSO_TOTAL', 'CALLCENTER', 'NIR', 'PITSTOP']); // TI não aparece
+
+  // Acesso total: lista sem TI; não cria nem edita TI
+  const list = (await call('GET', '/users', undefined, as('total'))).body.data;
+  assert.ok(list.length > 0 && list.every((u) => u.role.code !== 'TI'));
+  let r = await call('POST', '/users', { name: 'X', username: 'novo.ti', password: 'SenhaForte1', roleId: role('TI').id }, as('total'));
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'HIERARQUIA_INSUFICIENTE');
+  r = await call('PATCH', `/users/${auth.ti.user.id}`, { active: false }, as('total'));
+  assert.equal(r.status, 403);
+  assert.equal((await call('POST', `/users/${auth.ti.user.id}/reset-password`, { password: 'SenhaForte1' }, as('total'))).status, 403);
+  assert.equal((await call('GET', `/users/${auth.ti.user.id}`, undefined, as('total'))).status, 403);
+  assert.equal((await call('GET', '/users', undefined, as('nir'))).status, 403);
+
+  // cria usuário NIR (senha provisória)
+  const login = `maria.${Date.now()}`;
+  r = await call('POST', '/users', { name: 'Maria Teste', username: login, password: 'Provisoria1', roleId: role('NIR').id }, as('total'));
+  assert.equal(r.status, 201);
+  assert.equal(r.body.data.mustChangePassword, true);
+  assert.equal(JSON.stringify(r.body).includes('Provisoria1'), false);
+  const uid = r.body.data.id;
+  r = await call('POST', '/users', { name: 'Outra', username: login.toUpperCase(), password: 'Provisoria1', roleId: role('NIR').id }, as('total'));
+  assert.equal(r.status, 409); assert.equal(r.body.error.code, 'USUARIO_JA_EXISTE'); // sem diferenciar maiúsculas
+  assert.equal((await call('POST', '/users', { name: 'Fraca', username: `${login}2`, password: '123', roleId: role('NIR').id }, as('total'))).status, 422);
+
+  // login com senha provisória: só pode trocar a senha
+  r = await rawCall('POST', '/auth/login', { username: login, password: 'Provisoria1' }, {});
+  assert.equal(r.status, 200); assert.equal(r.body.data.user.mustChangePassword, true);
+  const oldToken = r.body.data.token;
+  r = await rawCall('GET', '/aihs', undefined, bearer(oldToken));
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'SENHA_TROCA_OBRIGATORIA');
+  assert.equal((await rawCall('GET', '/auth/me', undefined, bearer(oldToken))).status, 200);
+  r = await rawCall('POST', '/auth/change-password', { currentPassword: 'errada123', newPassword: 'NovaSenha123' }, bearer(oldToken));
+  assert.equal(r.status, 422); assert.equal(r.body.error.code, 'SENHA_ATUAL_INCORRETA');
+  assert.equal((await rawCall('POST', '/auth/change-password', { currentPassword: 'Provisoria1', newPassword: 'curta' }, bearer(oldToken))).status, 422);
+  assert.equal((await rawCall('POST', '/auth/change-password', { currentPassword: 'Provisoria1', newPassword: 'Provisoria1' }, bearer(oldToken))).status, 422);
+  r = await rawCall('POST', '/auth/change-password', { currentPassword: 'Provisoria1', newPassword: 'NovaSenha123' }, bearer(oldToken));
+  assert.equal(r.status, 200);
+  const token = r.body.data.token;
+  assert.equal((await rawCall('GET', '/aihs', undefined, bearer(oldToken))).status, 401); // token antigo invalidado
+  assert.equal((await rawCall('GET', '/aihs', undefined, bearer(token))).status, 200);
+  assert.equal((await rawCall('POST', '/aihs/35260000001/contacts', { reason: 'Exames', outcome: 'Atendeu' }, bearer(token))).status, 403); // NIR não faz contato
+
+  // redefinir senha: volta a exigir troca e derruba o token
+  assert.equal((await call('POST', `/users/${uid}/reset-password`, { password: 'Reset12345' }, as('total'))).status, 200);
+  assert.equal((await rawCall('GET', '/aihs', undefined, bearer(token))).status, 401);
+  assert.equal((await rawCall('POST', '/auth/login', { username: login, password: 'Reset12345' }, {})).body.data.user.mustChangePassword, true);
+
+  // Acesso total não promove ninguém a TI; muda o perfil dentro do que pode e inativa
+  assert.equal((await call('PATCH', `/users/${uid}`, { roleId: role('TI').id }, as('total'))).status, 403);
+  r = await call('PATCH', `/users/${uid}`, { roleId: role('CALLCENTER').id }, as('total'));
+  assert.equal(r.status, 200); assert.equal(r.body.data.role.code, 'CALLCENTER');
+  const live = (await rawCall('POST', '/auth/login', { username: login, password: 'Reset12345' }, {})).body.data.token;
+  r = await call('PATCH', `/users/${uid}`, { active: false }, as('total'));
+  assert.equal(r.status, 200); assert.equal(r.body.data.active, false);
+  r = await rawCall('GET', '/aihs', undefined, bearer(live)); // vale na hora
+  assert.equal(r.status, 401); assert.equal(r.body.error.code, 'USUARIO_INATIVO');
+  r = await rawCall('POST', '/auth/login', { username: login, password: 'Reset12345' }, {});
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'USUARIO_INATIVO');
+  assert.equal((await call('PATCH', `/users/${uid}`, {}, as('total'))).status, 422);
+  assert.equal((await call('GET', '/users/999999')).status, 404);
+});
+
+test('usuários: o último TI ativo não pode se bloquear nem se rebaixar', async () => {
+  const roles = (await call('GET', '/roles')).body.data;
+  const ti = roles.find((x) => x.code === 'TI');
+  const nir = roles.find((x) => x.code === 'NIR');
+  // cria um segundo TI e o inativa, para sobrar só o TI de teste ativo (se não houver outros TIs no banco)
+  const r = await call('POST', '/users', { name: 'TI 2', username: `ti2.${Date.now()}`, password: 'SenhaForte1', roleId: ti.id });
+  assert.equal(r.status, 201);
+  assert.equal((await call('PATCH', `/users/${r.body.data.id}`, { active: false })).status, 200); // há outro TI ativo: pode
+
+  const activeTis = (await call('GET', `/users?roleId=${ti.id}&active=true`)).body.data;
+  if (activeTis.length === 1) {
+    const only = activeTis[0].id; // é o TI de teste (quem está chamando)
+    let b = await call('PATCH', `/users/${only}`, { active: false });
+    assert.equal(b.status, 409); assert.equal(b.body.error.code, 'ULTIMO_TI_ATIVO');
+    b = await call('PATCH', `/users/${only}`, { roleId: nir.id });
+    assert.equal(b.status, 409); assert.equal(b.body.error.code, 'ULTIMO_TI_ATIVO');
+    assert.equal((await call('PATCH', `/users/${only}`, { name: 'Teste TI' })).status, 200); // mudar o nome pode
+  }
+});
+
+test('perfis: só TI edita permissões; TI é imutável; mudança vale na hora', async () => {
+  const roles = (await call('GET', '/roles')).body.data;
+  const byCode = (c) => roles.find((x) => x.code === c);
+  const perms = (await call('GET', '/permissions')).body.data;
+  assert.equal(perms.length, 18);
+
+  const cc = byCode('CALLCENTER');
+  assert.deepEqual(cc.permissions.filter((p) => !p.endsWith('.read')).sort(), ['contacts.write', 'exams.schedule']);
+  assert.deepEqual(byCode('NIR').permissions.filter((p) => !p.endsWith('.read')).sort(),
+    ['aihs.create', 'aihs.duplicate', 'aihs.status', 'consultations.write', 'exams.write']);
+  assert.deepEqual(byCode('PITSTOP').permissions.filter((p) => !p.endsWith('.read')), ['checklist.write']);
+  assert.ok(!byCode('ACESSO_TOTAL').permissions.includes('roles.manage'));
+  assert.ok(byCode('ACESSO_TOTAL').permissions.includes('aihs.sync'));
+
+  let r = await call('PUT', `/roles/${cc.id}/permissions`, { permissions: [] }, as('total')); // Acesso total não edita perfis
+  assert.equal(r.status, 403);
+  r = await call('PUT', `/roles/${byCode('TI').id}/permissions`, { permissions: ['aihs.read'] });
+  assert.equal(r.status, 409); assert.equal(r.body.error.code, 'PERFIL_TI_IMUTAVEL');
+  r = await call('PUT', `/roles/${cc.id}/permissions`, { permissions: ['nao.existe'] });
+  assert.equal(r.status, 422);
+
+  // retira exams.schedule do call center: o agendamento passa a ser barrado, sem precisar novo login
+  const without = cc.permissions.filter((p) => p !== 'exams.schedule');
+  r = await call('PUT', `/roles/${cc.id}/permissions`, { permissions: without });
+  assert.equal(r.status, 200); assert.ok(!r.body.data.permissions.includes('exams.schedule'));
+  r = await call('PATCH', '/exams/999999', { scheduledAt: '2026-12-10T14:00:00Z' }, as('callcenter'));
+  assert.equal(r.status, 403); assert.equal(r.body.error.code, 'SEM_PERMISSAO');
+  r = await call('PUT', `/roles/${cc.id}/permissions`, { permissions: cc.permissions }); // restaura
+  assert.equal(r.status, 200);
+  assert.notEqual((await call('PATCH', '/exams/999999', { scheduledAt: '2026-12-10T14:00:00Z' }, as('callcenter'))).status, 403);
+});
+
 (async () => {
   let failed = 0;
+  await setupUsers();
   for (const [name, fn] of tests) {
     try {
       await fn();

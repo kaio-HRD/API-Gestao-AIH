@@ -12,10 +12,23 @@ info:
     - **Erro**: `{ "error": { "code", "message", "details?" } }`. O campo `code` é estável e pode ser usado pelo cliente.
     - **Validação** (Zod): `422 VALIDATION_ERROR`, com `details: [{ in, path, message }]`. JSON malformado: `400 INVALID_JSON`.
     - **Paginação**: `page` (padrão 1) e `pageSize` (padrão 20, máximo 100; valores maiores são limitados a 100).
-    - **Autenticação**: ainda **não existe** verificação de credencial (o middleware `auth` não bloqueia rotas). Quando entrar, será token (JWT/OIDC) com perfis NIR, call center e leitura.
-      O middleware já preenche o usuário da requisição, usado para gravar o **responsável pelo contato**: fora de produção aceita os cabeçalhos
-      `X-User-Id` e `X-User-Name` (sem eles, usa um operador de desenvolvimento); em produção, enquanto a verificação do token não existir,
-      `POST /aihs/{aihId}/contacts` responde `401 AUTENTICACAO_NECESSARIA`.
+    - **Autenticação**: JWT. `POST /auth/login` devolve o `token`; envie `Authorization: Bearer <token>` em todas as rotas, exceto `GET /health` e `POST /auth/login`.
+      Sem token (ou inválido/expirado): `401` (`TOKEN_AUSENTE`, `TOKEN_INVALIDO`, `TOKEN_EXPIRADO`, `USUARIO_INATIVO`). Sem permissão: `403 SEM_PERMISSAO`.
+      O usuário é lido do banco a cada requisição: inativar um usuário ou mudar as permissões de um perfil vale na hora.
+      Trocar a senha invalida os tokens antigos. Usuário com senha provisória (`mustChangePassword`) só acessa `/auth/me` e `/auth/change-password` (`403 SENHA_TROCA_OBRIGATORIA` nas demais).
+      O **responsável pelo contato** (`operator`) é o usuário do token.
+    - **Perfis e permissões** (todos os perfis consultam tudo; a tabela mostra quem **altera**):
+
+      | Perfil | Pode alterar |
+      |---|---|
+      | TI (level 100) | tudo, inclusive usuários e permissões dos perfis (`roles.manage`) |
+      | Acesso total (level 90) | tudo, exceto `roles.manage` e usuários de TI |
+      | PIT STOP (10) | checklist (`checklist.write`) |
+      | Call center (10) | contatos (`contacts.write`) e agendamento de exames (`exams.schedule`) |
+      | NIR (10) | exames, consultas, cadastro de AIH, status manual da AIH e marcar duplicada |
+
+      `POST /aihs/sync` exige `aihs.sync` (TI e Acesso total). **Hierarquia**: um usuário só vê, cria, edita, inativa ou redefine a senha de usuários de perfil com `level` menor ou igual ao seu.
+      O sistema nunca fica sem TI ativo (`409 ULTIMO_TI_ATIVO`).
     - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres` os dados vêm do PostgreSQL; as AIHs e pacientes são alimentados pela sincronização com o Oracle (MV) — ver `POST /aihs/sync`.
 
     ## Regras de negócio
@@ -60,6 +73,10 @@ servers:
   - url: /api
     description: Mesmo endereço em que a documentação foi aberta
 tags:
+  - name: Autenticação
+    description: Login, usuário logado e troca de senha.
+  - name: Usuários
+    description: Gestão de usuários, perfis e permissões (users.manage / roles.manage).
   - name: Saúde
     description: Verificação de funcionamento da API.
   - name: Dashboard
@@ -79,10 +96,14 @@ tags:
   - name: Lookups
     description: Listas de domínio (enums, especialidades, procedimentos SIGTAP).
 
+security:
+  - bearerAuth: []
+
 paths:
   /health:
     get:
       tags: [Saúde]
+      security: []
       summary: Saúde da API
       operationId: getHealth
       responses:
@@ -638,6 +659,11 @@ paths:
       description: |
         Informe ao menos um campo. Pode **promover AIHs** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
+
+        **Permissão:** `exams.write` (NIR, Acesso total, TI) altera qualquer campo. Quem tem só `exams.schedule` (**call center**)
+        só pode informar/alterar `scheduledAt` e levar o exame para `Em acompanhamento` (que exige a data). Não pode alterar
+        os demais campos, remover a data, voltar para `Pendente`, concluir nem mexer em exame concluído
+        (`403 CAMPO_SEM_PERMISSAO`, `STATUS_SEM_PERMISSAO` ou `EXAME_CONCLUIDO_SEM_PERMISSAO`).
       operationId: updateExam
       parameters:
         - $ref: '#/components/parameters/ExamIdPath'
@@ -1006,7 +1032,317 @@ paths:
                       contactReasons: { type: array, items: { $ref: '#/components/schemas/ContactReason' } }
                       contactOutcomes: { type: array, items: { $ref: '#/components/schemas/ContactOutcome' } }
 
+  /auth/login:
+    post:
+      tags: [Autenticação]
+      summary: Entrar (devolve o token JWT)
+      description: |
+        Login sem diferenciar maiúsculas. Usuário/senha errados: `401 CREDENCIAIS_INVALIDAS` (mesma resposta para login inexistente).
+        Usuário inativo: `403 USUARIO_INATIVO`. Após 5 tentativas erradas (mesmo login e IP) em 15 minutos: `429 MUITAS_TENTATIVAS`.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, example: maria.silva }
+                password: { type: string, format: password }
+      responses:
+        '200':
+          description: Autenticado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429':
+          description: "`MUITAS_TENTATIVAS` — aguarde `details.retryAfterSeconds`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/me:
+    get:
+      tags: [Autenticação]
+      summary: Usuário logado, perfil e permissões
+      description: Funciona mesmo com senha provisória. Use `permissions` para mostrar/esconder botões no front.
+      operationId: getMe
+      responses:
+        '200':
+          description: Usuário logado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SessionUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/change-password:
+    post:
+      tags: [Autenticação]
+      summary: Trocar a própria senha
+      description: Devolve um **token novo** (o anterior deixa de valer). Senha de 8 a 72 bytes, diferente da atual. Remove a marca de senha provisória.
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string, format: password }
+                newPassword: { type: string, format: password, minLength: 8 }
+      responses:
+        '200':
+          description: Senha trocada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /users:
+    get:
+      tags: [Usuários]
+      summary: Listar usuários
+      description: "Exige `users.manage`. Só traz usuários de perfil com `level` menor ou igual ao do chamador (Acesso total não vê TI)."
+      operationId: listUsers
+      parameters:
+        - { name: search, in: query, description: Nome ou login (sem acento), schema: { type: string } }
+        - { name: roleId, in: query, schema: { type: integer } }
+        - { name: active, in: query, schema: { type: boolean } }
+      responses:
+        '200':
+          description: Usuários.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/User' } }
+                  meta: { type: object, properties: { total: { type: integer } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Usuários]
+      summary: Criar usuário
+      description: |
+        Exige `users.manage` e só cria perfil com `level` menor ou igual ao seu (`403 HIERARQUIA_INSUFICIENTE`).
+        Nasce com senha provisória (`mustChangePassword = true`). Login repetido (sem diferenciar maiúsculas): `409 USUARIO_JA_EXISTE`.
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, username, password, roleId]
+              properties:
+                name: { type: string, maxLength: 200 }
+                username: { type: string, minLength: 3, maxLength: 100, description: "Letras, números, . _ - @" }
+                password: { type: string, format: password, minLength: 8, description: Senha provisória }
+                roleId: { type: integer }
+      responses:
+        '201':
+          description: Criado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: "`USUARIO_JA_EXISTE`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /users/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    get:
+      tags: [Usuários]
+      summary: Obter usuário
+      operationId: getUser
+      responses:
+        '200':
+          description: Usuário.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Usuários]
+      summary: Editar, trocar o perfil, inativar ou reativar
+      description: |
+        Usuário não é apagado, é **inativado** (`active = false`): o histórico de contatos aponta para o id. Vale na hora (o token dele deixa de funcionar).
+        O usuário alvo e o novo perfil precisam ter `level` menor ou igual ao do chamador (`403 HIERARQUIA_INSUFICIENTE`).
+        Não deixa o sistema sem TI ativo: `409 ULTIMO_TI_ATIVO`.
+      operationId: updateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                roleId: { type: integer }
+                active: { type: boolean }
+      responses:
+        '200':
+          description: Atualizado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`ULTIMO_TI_ATIVO`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /users/{id}/reset-password:
+    post:
+      tags: [Usuários]
+      summary: Redefinir a senha de um usuário
+      description: Define uma senha provisória (o usuário terá de trocá-la no próximo login) e invalida os tokens dele. Mesma regra de hierarquia.
+      operationId: resetUserPassword
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password, minLength: 8 }
+      responses:
+        '200':
+          description: Senha redefinida.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /roles:
+    get:
+      tags: [Usuários]
+      summary: Listar perfis e suas permissões
+      description: "Exige `users.manage` ou `roles.manage`. Traz só perfis com `level` menor ou igual ao do chamador."
+      operationId: listRoles
+      responses:
+        '200':
+          description: Perfis.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Role' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /permissions:
+    get:
+      tags: [Usuários]
+      summary: Listar todas as permissões do sistema
+      description: Exige `roles.manage` (TI).
+      operationId: listPermissions
+      responses:
+        '200':
+          description: Permissões.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        code: { type: string, example: exams.write }
+                        description: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /roles/{id}/permissions:
+    put:
+      tags: [Usuários]
+      summary: Definir as permissões de um perfil (dar ou retirar)
+      description: |
+        Exige `roles.manage` (só TI). **Substitui** a lista do perfil; vale na hora para quem já está logado.
+        O perfil TI não pode ser alterado (`409 PERFIL_TI_IMUTAVEL`). Permissão inexistente: `422`.
+      operationId: setRolePermissions
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissions]
+              properties:
+                permissions: { type: array, items: { type: string }, example: [dashboard.read, aihs.read, checklist.write] }
+      responses:
+        '200':
+          description: Perfil atualizado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Role' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`PERFIL_TI_IMUTAVEL`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token de `POST /auth/login`.
+
   parameters:
     Page:
       name: page
@@ -1055,6 +1391,20 @@ components:
       schema: { type: integer, minimum: 1 }
 
   responses:
+    Unauthorized:
+      description: "Sem token ou token inválido (`TOKEN_AUSENTE`, `TOKEN_INVALIDO`, `TOKEN_EXPIRADO`, `USUARIO_INATIVO`, `CREDENCIAIS_INVALIDAS`)."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: TOKEN_AUSENTE, message: "Informe o token no cabeçalho Authorization: Bearer <token>" }
+    Forbidden:
+      description: "Sem permissão (`SEM_PERMISSAO`, `HIERARQUIA_INSUFICIENTE`, `CAMPO_SEM_PERMISSAO`, `STATUS_SEM_PERMISSAO`, `SENHA_TROCA_OBRIGATORIA`, `USUARIO_INATIVO`)."
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: SEM_PERMISSAO, message: Seu perfil não tem permissão para esta ação, details: { required: [exams.write] } }
     NotFound:
       description: "Recurso não encontrado (`NOT_FOUND`) ou rota inexistente (`ROUTE_NOT_FOUND`)."
       content:
@@ -1085,6 +1435,57 @@ components:
               details: { aihId: '35260000006' }
 
   schemas:
+    Role:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string, enum: [TI, ACESSO_TOTAL, PITSTOP, CALLCENTER, NIR] }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        level: { type: integer, description: Hierarquia de gestão de usuários (TI 100, Acesso total 90, operacionais 10). }
+        isSystem: { type: boolean }
+        permissions: { type: array, items: { type: string } }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        username: { type: string }
+        role:
+          type: object
+          properties:
+            id: { type: integer }
+            code: { type: string }
+            name: { type: string }
+            level: { type: integer }
+        active: { type: boolean }
+        mustChangePassword: { type: boolean }
+        lastLoginAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    SessionUser:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        username: { type: string }
+        role:
+          type: object
+          properties:
+            id: { type: integer }
+            code: { type: string }
+            name: { type: string }
+            level: { type: integer }
+        permissions: { type: array, items: { type: string }, example: [aihs.read, exams.write] }
+        mustChangePassword: { type: boolean }
+    LoginResult:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            token: { type: string }
+            expiresIn: { type: string, example: 8h }
+            user: { $ref: '#/components/schemas/SessionUser' }
     # ---------- Enums ----------
     AihStatus:
       type: string
@@ -1161,7 +1562,7 @@ components:
           properties:
             code:
               type: string
-              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AGENDAMENTO_OBRIGATORIO`, `TRANSICAO_STATUS_INVALIDA`, `AIH_FINALIZADA_NAO_DUPLICAVEL`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AGENDAMENTO_OBRIGATORIO`, `TRANSICAO_STATUS_INVALIDA`, `AIH_FINALIZADA_NAO_DUPLICAVEL`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `TOKEN_AUSENTE`, `TOKEN_INVALIDO`, `TOKEN_EXPIRADO`, `CREDENCIAIS_INVALIDAS`, `MUITAS_TENTATIVAS`, `USUARIO_INATIVO`, `SEM_PERMISSAO`, `HIERARQUIA_INSUFICIENTE`, `SENHA_TROCA_OBRIGATORIA`, `USUARIO_JA_EXISTE`, `ULTIMO_TI_ATIVO`, `PERFIL_TI_IMUTAVEL`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
             message: { type: string }
             details:
               description: Informação extra (lista de erros de validação ou objeto de contexto).

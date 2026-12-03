@@ -1,6 +1,6 @@
 const { examRepository } = require('../repositories');
-const { SCHEDULE_REQUIRED_STATUSES } = require('../constants');
-const { NotFoundError } = require('../utils/AppError');
+const { SCHEDULE_REQUIRED_STATUSES, EXAM_STATUS } = require('../constants');
+const { NotFoundError, ForbiddenError } = require('../utils/AppError');
 const { getAihOrFail, assertAihWritable, assertScheduled } = require('./guards');
 const aihService = require('./aih.service');
 
@@ -46,8 +46,33 @@ async function create(aihId, body) {
   return { data: exam, meta: aihService.readinessMeta(transition) };
 }
 
-async function update(id, patch) {
+/**
+ * Permissão exams.schedule (call center), sem exams.write: só agenda. Pode informar/alterar `scheduledAt` e levar o
+ * exame para "Em acompanhamento" (que exige a data, conferida logo abaixo). Não altera nome, categoria nem observações,
+ * não remove a data, não volta o exame para "Pendente" nem mexe em exame já concluído.
+ */
+function assertScheduleOnly(exam, patch) {
+  const extra = Object.keys(patch).filter((k) => k !== 'scheduledAt' && k !== 'status');
+  if (extra.length) {
+    throw new ForbiddenError('CAMPO_SEM_PERMISSAO', 'Seu perfil só pode alterar a data de agendamento e o status do exame', { fields: extra });
+  }
+  if (exam.status === EXAM_STATUS.CONCLUIDO) {
+    throw new ForbiddenError('EXAME_CONCLUIDO_SEM_PERMISSAO', 'Exame concluído só pode ser alterado pelo NIR');
+  }
+  if (patch.scheduledAt === null) {
+    throw new ForbiddenError('CAMPO_SEM_PERMISSAO', 'Seu perfil não pode remover a data de agendamento', { fields: ['scheduledAt'] });
+  }
+  if (patch.status !== undefined && patch.status !== exam.status && patch.status !== EXAM_STATUS.EM_ACOMPANHAMENTO) {
+    throw new ForbiddenError('STATUS_SEM_PERMISSAO', `Seu perfil só pode passar o exame para "${EXAM_STATUS.EM_ACOMPANHAMENTO}" (agendado)`, {
+      allowed: [EXAM_STATUS.EM_ACOMPANHAMENTO],
+    });
+  }
+}
+
+/** `scheduleOnly`: o usuário tem exams.schedule mas não exams.write (ver exam.controller). */
+async function update(id, patch, { scheduleOnly = false } = {}) {
   const exam = await loadWritable(id);
+  if (scheduleOnly) assertScheduleOnly(exam, patch);
   // valida o estado final (item atual + patch): mandar só o status também respeita a data já gravada
   assertScheduled({
     status: patch.status ?? exam.status,

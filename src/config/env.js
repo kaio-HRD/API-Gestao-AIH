@@ -13,6 +13,16 @@ if (!SYNC_SOURCES.includes(syncSource)) {
   throw new Error(`AIH_SYNC_SOURCE inválido: "${syncSource}". Use: ${SYNC_SOURCES.join(' | ')}`);
 }
 
+const isProduction = (process.env.NODE_ENV || 'development') === 'production';
+
+// Segredo do JWT. Em produção é obrigatório (mín. 32 caracteres). Fora dela, sem JWT_SECRET, gera um aleatório a cada
+// boot (os tokens deixam de valer ao reiniciar), o que basta para desenvolvimento e testes.
+let jwtSecret = process.env.JWT_SECRET || '';
+if (isProduction && jwtSecret.length < 32) {
+  throw new Error('JWT_SECRET é obrigatório em produção e deve ter pelo menos 32 caracteres');
+}
+if (!jwtSecret) jwtSecret = require('crypto').randomBytes(48).toString('hex');
+
 const corsOrigin = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
 
 module.exports = Object.freeze({
@@ -22,6 +32,10 @@ module.exports = Object.freeze({
   DATABASE_URL: process.env.DATABASE_URL || '',
   CORS_ORIGIN: corsOrigin.includes('*') ? '*' : corsOrigin,
   API_PREFIX: '/api/',
+  JWT_SECRET: jwtSecret,
+  JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '8h', // ex.: 15m, 8h, 1d
+  // custo do bcrypt (10 a 12 em produção; o smoke test usa 4 para ser rápido)
+  BCRYPT_COST: Number(process.env.BCRYPT_COST) || (process.env.NODE_ENV === 'test' ? 4 : 10),
   ORACLE_CONNECT_STRING: process.env.ORACLE_CONNECT_STRING || '',
   ORACLE_USER: process.env.ORACLE_USER || '',
   ORACLE_PASSWORD: process.env.ORACLE_PASSWORD || '',
