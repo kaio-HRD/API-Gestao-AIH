@@ -34,14 +34,14 @@ CREATE TABLE aihs (
   created_at     timestamptz  NOT NULL DEFAULT now(),      -- criação da AIH (timestamp completo)
   updated_at     timestamptz  NOT NULL DEFAULT now(),
   CONSTRAINT aihs_id_digits CHECK (id ~ '^[0-9]{1,11}$'),
-  CONSTRAINT aihs_origin_chk CHECK (origin IN ('Ambulatorial', 'Urgência')),
+  CONSTRAINT aihs_origin_chk CHECK (origin IN ('Ambulatorial', 'Urgência', 'Internação')),
   CONSTRAINT aihs_status_chk CHECK (status IN (
     'Novo sem tratativa', 'Em tratativa pelo PIT STOP', 'Em tratativa pelo NIR', 'Pronto para envio',
     'Enviado aguardando regulação', 'Aguardando agendamento', 'Agendada', 'Cirurgia executada', 'Cirurgia cancelada',
     'AIH cancelada', 'AIH duplicada', 'Resolvida (urgência)'
   )),
   -- Regra 5: "Resolvida (urgência)" só vale para origem Urgência (e urgência nasce resolvida, somente leitura)
-  CONSTRAINT aihs_urgencia_chk CHECK ((origin = 'Urgência') = (status = 'Resolvida (urgência)'))
+  CONSTRAINT aihs_urgencia_chk CHECK ((origin = 'Urgência' OR origin = 'Internação') = (status = 'Resolvida (urgência)'))
 );
 
 
@@ -60,13 +60,13 @@ CREATE TABLE exams (
   id         serial       PRIMARY KEY,
   aih_id     varchar(11)  NOT NULL REFERENCES aihs (id) ON DELETE RESTRICT,
   name       varchar(200) NOT NULL,
-  category   varchar(20)  NOT NULL DEFAULT 'Não classificado',
+  category   varchar(20)  NOT NULL DEFAULT 'outros',  -- Imagem, Laboratorial, Não classificado
   status     varchar(20)  NOT NULL DEFAULT 'Pendente',
   scheduled_at timestamptz,                                -- data e hora do agendamento: opcional ao criar, obrigatória fora de 'Pendente'
   notes      text,
   created_at timestamptz  NOT NULL DEFAULT now(),
   updated_at timestamptz  NOT NULL DEFAULT now(),
-  CONSTRAINT exams_category_chk CHECK (category IN ('Imagem', 'Laboratorial', 'Não classificado')),
+  CONSTRAINT exams_category_chk CHECK (category IN ('Imagem', 'Laboratorial', 'outros')),
   CONSTRAINT exams_status_chk CHECK (status IN ('Pendente', 'Em acompanhamento', 'Concluído')),
   CONSTRAINT exams_scheduled_chk CHECK (status = 'Pendente' OR scheduled_at IS NOT NULL)
 );
@@ -102,14 +102,12 @@ CREATE TABLE contact_attempts (
 CREATE TABLE checklist_aihs (
   id                    serial       PRIMARY KEY,
   aih_id                varchar(11)  NOT NULL UNIQUE REFERENCES aihs (id) ON DELETE RESTRICT,  -- um checklist por AIH
-  required_fild         boolean      NOT NULL,
-  required_fild_obs     varchar(255) NOT NULL DEFAULT '',
-  fild_22               boolean      NOT NULL,
-  fild_22_obs           varchar(255) NOT NULL DEFAULT '',
+  required_field        boolean      NOT NULL,
+  field_22              boolean      NOT NULL,
   opme                  boolean      NOT NULL,
-  opme_obs              varchar(255) NOT NULL DEFAULT '',
+  general_obs_nir         text,
+  general_obs_pit_stop    text,
   personal_document     boolean      NOT NULL,
-  personal_document_obs varchar(255) NOT NULL DEFAULT '',
   created_at            timestamptz  NOT NULL DEFAULT now(),
   updated_at            timestamptz  NOT NULL DEFAULT now()
 );

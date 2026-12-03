@@ -46,7 +46,7 @@ INSERT INTO exams (id, aih_id, name, category, status, scheduled_at, notes) VALU
   (7, '35260000004', 'Biometria ocular', 'Imagem', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
   (8, '35260000005', 'Papanicolau', 'Laboratorial', 'Em acompanhamento', '2026-12-02T12:00:00.000Z', 'Aguardando laudo do laboratório'),
   (9, '35260000006', 'Eletrocardiograma', 'Imagem', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
-  (10, '35260000008', 'Audiometria', 'Não classificado', 'Pendente', '2026-12-07T12:00:00.000Z', NULL),
+  (10, '35260000008', 'Audiometria', 'outros', 'Pendente', '2026-12-07T12:00:00.000Z', NULL),
   (11, '35260000009', 'Ressonância magnética de pelve', 'Imagem', 'Pendente', NULL, 'AIH cancelada: não entra no dashboard');
 
 SELECT setval(pg_get_serial_sequence('exams', 'id'), (SELECT max(id) FROM exams));
