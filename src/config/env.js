@@ -7,6 +7,12 @@ if (!REPOSITORIES.includes(repository)) {
   throw new Error(`REPOSITORY inválido: "${repository}". Use: ${REPOSITORIES.join(' | ')}`);
 }
 
+const SYNC_SOURCES = ['oracle', 'mock'];
+const syncSource = (process.env.AIH_SYNC_SOURCE || 'oracle').toLowerCase();
+if (!SYNC_SOURCES.includes(syncSource)) {
+  throw new Error(`AIH_SYNC_SOURCE inválido: "${syncSource}". Use: ${SYNC_SOURCES.join(' | ')}`);
+}
+
 const corsOrigin = (process.env.CORS_ORIGIN || '*').split(',').map((s) => s.trim()).filter(Boolean);
 
 module.exports = Object.freeze({
@@ -18,5 +24,14 @@ module.exports = Object.freeze({
   API_PREFIX: '/api/',
   ORACLE_CONNECT_STRING: process.env.ORACLE_CONNECT_STRING || '',
   ORACLE_USER: process.env.ORACLE_USER || '',
-  ORACLE_PASSWORD: process.env.ORACLE_PASSWORD || ''
+  ORACLE_PASSWORD: process.env.ORACLE_PASSWORD || '',
+  ORACLE_CLIENT_LIB_DIR: process.env.ORACLE_CLIENT_LIB_DIR || '',
+  ORACLE_CALL_TIMEOUT_MS: Number(process.env.ORACLE_CALL_TIMEOUT_MS) || 0,
+  // Sincronização Oracle -> Postgres: janela padrão (dias para trás) e intervalo automático (0 = desligado)
+  AIH_SYNC_DAYS_BACK: Number(process.env.AIH_SYNC_DAYS_BACK) || 7,
+  // oracle (MV real) | mock (linhas fictícias no formato do select; ver src/mocks/oracleAihRows.js)
+  AIH_SYNC_SOURCE: syncSource,
+  // opcional (só com mock): JSON com linhas no formato do select, no lugar das linhas embutidas
+  AIH_SYNC_MOCK_FILE: process.env.AIH_SYNC_MOCK_FILE || '',
+  AIH_SYNC_INTERVAL_MINUTES: Number(process.env.AIH_SYNC_INTERVAL_MINUTES) || 0,
 });

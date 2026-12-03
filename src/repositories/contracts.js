@@ -14,30 +14,40 @@
  * @property {(aih: import('../types').Aih) => Promise<import('../types').Aih>} create
  * @property {(id: string, status: string) => Promise<import('../types').Aih|null>} updateStatus
  * @property {() => Promise<{status: string, count: number}[]>} countByStatus
- * @property {(criteria: import('../types').OpenAihCriteria) => Promise<number[]>} distinctPatientIds   pacientes com AIH "aberta"
+ * @property {(criteria: import('../types').OpenAihCriteria) => Promise<string[]>} listOpenIds   números das AIHs "abertas"
  * @property {(criteria: import('../types').OpenAihCriteria) => Promise<{patientId: number, procedureCode: string}[]>} listDuplicateKeys   pares com 2+ AIHs abertas
  * @property {(patientId: number, procedureCode: string, criteria: import('../types').OpenAihCriteria) => Promise<import('../types').Aih[]>} findOpenByPatientAndProcedure
  *
- * @typedef {Object} ExamRepository
+ * @typedef {Object} ExamRepository   exames pertencem à AIH (aihId)
  * @property {(id: number) => Promise<import('../types').Exam|null>} findById
- * @property {(patientId: number, f?: {category?: string, status?: string}) => Promise<import('../types').Exam[]>} findByPatient
- * @property {(patientId: number, statuses?: string[]) => Promise<number>} count
- * @property {(q: {status: string, patientIds: number[]}) => Promise<{category: string, count: number}[]>} countByCategory
+ * @property {(aihId: string, f?: {category?: string, status?: string}) => Promise<import('../types').Exam[]>} findByAih
+ * @property {(aihIds: string[]) => Promise<import('../types').Exam[]>} findByAihIds
+ * @property {(aihId: string, statuses?: string[]) => Promise<number>} count
+ * @property {(q: {status: string, aihIds: string[]}) => Promise<{category: string, count: number}[]>} countByCategory
  * @property {(data: Omit<import('../types').Exam, 'id'>) => Promise<import('../types').Exam>} create
  * @property {(id: number, patch: Partial<import('../types').Exam>) => Promise<import('../types').Exam|null>} update
  * @property {(id: number) => Promise<boolean>} remove
  *
- * @typedef {Object} ConsultationRepository
+ * @typedef {Object} ConsultationRepository   consultas pertencem à AIH (aihId)
  * @property {(id: number) => Promise<import('../types').Consultation|null>} findById
- * @property {(patientId: number) => Promise<import('../types').Consultation[]>} findByPatient
- * @property {(patientId: number, statuses?: string[]) => Promise<number>} count
+ * @property {(aihId: string) => Promise<import('../types').Consultation[]>} findByAih
+ * @property {(aihIds: string[]) => Promise<import('../types').Consultation[]>} findByAihIds
+ * @property {(aihId: string, statuses?: string[]) => Promise<number>} count
  * @property {(data: Omit<import('../types').Consultation, 'id'>) => Promise<import('../types').Consultation>} create
  * @property {(id: number, patch: Partial<import('../types').Consultation>) => Promise<import('../types').Consultation|null>} update
+ * @property {(id: number) => Promise<boolean>} remove
  *
- * @typedef {Object} ContactRepository
- * @property {(patientId: number) => Promise<import('../types').ContactAttempt[]>} findByPatient   mais recentes primeiro
- * @property {(patientId: number) => Promise<{reason: string, count: number}[]>} countByReason
- * @property {(data: Omit<import('../types').ContactAttempt, 'id'>) => Promise<import('../types').ContactAttempt>} create
+ * @typedef {Object} ContactRepository   contatos pertencem à AIH (aihId)
+ * @property {(id: number) => Promise<import('../types').ContactAttempt|null>} findById
+ * @property {(aihId: string) => Promise<import('../types').ContactAttempt[]>} findByAih   mais recentes primeiro
+ * @property {(aihId: string) => Promise<{reason: string, count: number}[]>} countByReason
+ * @property {(data: Omit<import('../types').ContactAttempt, 'id'>, rule: {limit: number|null}) => Promise<{created: import('../types').ContactAttempt|null, used: number}>} createWithinLimit   conta e insere de forma atômica (por AIH e motivo); created = null se o limite já foi atingido; used = tentativas ANTES da inclusão
+ * @property {(id: number, patch: {outcome?: string, notes?: string}) => Promise<import('../types').ContactAttempt|null>} update
+ * @property {(id: number) => Promise<boolean>} remove
+ *
+ * @typedef {Object} ChecklistRepository   checklist (pit-stop): um por AIH
+ * @property {(aihId: string) => Promise<import('../types').ChecklistAih|null>} findByAih
+ * @property {(aihId: string, data: Omit<import('../types').ChecklistAih, 'id'|'aihId'|'createdAt'|'updatedAt'>) => Promise<import('../types').ChecklistAih>} upsert   cria ou substitui o checklist da AIH
  */
 
 /** Métodos exigidos por repositório (usado para validar as implementações no boot). */
@@ -45,11 +55,12 @@ const CONTRACT_METHODS = Object.freeze({
   patientRepository: ['findAll', 'findById'],
   aihRepository: [
     'findAll', 'findById', 'findByPatient', 'create', 'updateStatus',
-    'countByStatus', 'distinctPatientIds', 'listDuplicateKeys', 'findOpenByPatientAndProcedure',
+    'countByStatus', 'listOpenIds', 'listDuplicateKeys', 'findOpenByPatientAndProcedure',
   ],
-  examRepository: ['findById', 'findByPatient', 'count', 'countByCategory', 'create', 'update', 'remove'],
-  consultationRepository: ['findById', 'findByPatient', 'count', 'create', 'update'],
-  contactRepository: ['findByPatient', 'countByReason', 'create'],
+  examRepository: ['findById', 'findByAih', 'findByAihIds', 'count', 'countByCategory', 'create', 'update', 'remove'],
+  consultationRepository: ['findById', 'findByAih', 'findByAihIds', 'count', 'create', 'update', 'remove'],
+  contactRepository: ['findById', 'findByAih', 'countByReason', 'createWithinLimit', 'update', 'remove'],
+  checklistRepository: ['findByAih', 'upsert'],
 });
 
 module.exports = { CONTRACT_METHODS };

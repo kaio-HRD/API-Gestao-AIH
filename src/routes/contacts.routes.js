@@ -3,8 +3,11 @@ const controller = require('../controllers/contact.controller');
 const validate = require('../middlewares/validate');
 const schemas = require('../schemas/contact.schemas');
 
-router.get('/patients/:patientId/contacts', validate(schemas.byPatient), controller.list);
-router.post('/patients/:patientId/contacts', validate(schemas.create), controller.create);
-router.get('/patients/:patientId/contacts/limits', validate(schemas.byPatient), controller.limits);
+router.get('/aihs/:aihId/contacts', validate(schemas.byAih), controller.list);
+router.post('/aihs/:aihId/contacts', validate(schemas.create), controller.create);
+router.get('/aihs/:aihId/contacts/limits', validate(schemas.byAih), controller.limits);
+router.get('/contacts/:id', validate(schemas.byId), controller.getById);
+router.patch('/contacts/:id', validate(schemas.update), controller.update);
+router.delete('/contacts/:id', validate(schemas.byId), controller.remove);
 
 module.exports = router;

@@ -15,9 +15,10 @@ const TABLES = [
   { table: 'patients', rows: seed.patients, cols: { id: 'id', prontuario: 'prontuario', name: 'name', cpf: 'cpf', birth_date: 'birthDate', mother_name: 'motherName' }, serial: true },
   { table: 'procedures_hight_cost', rows: seed.procedures, cols: { procedure_code: 'procedureCode', procedure: 'procedure', high_cost: 'highCost' } },
   { table: 'aihs', rows: seed.aihs, cols: { id: 'id', patient_id: 'patientId', procedure: 'procedure', procedure_code: 'procedureCode', specialty: 'specialty', doctor: 'doctor', requested_at: 'requestedAt', origin: 'origin', status: 'status', created_at: 'createdAt' } },
-  { table: 'exams', rows: seed.exams, cols: { id: 'id', patient_id: 'patientId', name: 'name', category: 'category', status: 'status', due_date: 'dueDate', notes: 'notes' }, serial: true },
-  { table: 'consultations', rows: seed.consultations, cols: { id: 'id', patient_id: 'patientId', specialty: 'specialty', status: 'status', notes: 'notes' }, serial: true },
-  { table: 'contact_attempts', rows: seed.contacts, cols: { id: 'id', patient_id: 'patientId', aih_id: 'aihId', reason: 'reason', outcome: 'outcome', notes: 'notes', created_at: 'createdAt' }, serial: true },
+  { table: 'exams', rows: seed.exams, cols: { id: 'id', aih_id: 'aihId', name: 'name', category: 'category', status: 'status', scheduled_at: 'scheduledAt', notes: 'notes' }, serial: true },
+  { table: 'consultations', rows: seed.consultations, cols: { id: 'id', aih_id: 'aihId', specialty: 'specialty', status: 'status', scheduled_at: 'scheduledAt', notes: 'notes' }, serial: true },
+  { table: 'contact_attempts', rows: seed.contacts, cols: { id: 'id', aih_id: 'aihId', reason: 'reason', outcome: 'outcome', notes: 'notes', created_at: 'createdAt' }, serial: true },
+  { table: 'checklist_aihs', rows: seed.checklists, cols: { id: 'id', aih_id: 'aihId', required_fild: 'requiredField', required_fild_obs: 'requiredFieldObs', fild_22: 'field22', fild_22_obs: 'field22Obs', opme: 'opme', opme_obs: 'opmeObs', personal_document: 'personalDocument', personal_document_obs: 'personalDocumentObs', created_at: 'createdAt' }, serial: true },
 ];
 
 let sql = '-- GERADO por `npm run db:seed-sql` a partir de src/repositories/memory/seed.js. Não edite à mão.\n-- Dados fictícios.\n\nBEGIN;\n\n';

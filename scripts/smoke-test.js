@@ -1,22 +1,31 @@
 // Teste de fumaça: sobe a app em porta aleatória e exercita as regras principais.
 // Uso: npm run smoke
 process.env.NODE_ENV = 'test';
+process.env.REPOSITORY = process.env.SMOKE_REPOSITORY || 'memory'
+
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const app = require('../src/app');
 
+
 const server = http.createServer(app).listen(0);
 const base = `http://127.0.0.1:${server.address().port}/api/`;
 
-async function call(method, path, body) {
+async function call(method, path, body, headers = {}) {
   const res = await fetch(base + path, {
     method,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
+
+const ALL_OK = { requiredField: true, field22: true, opme: true, personalDocument: true };
+const NONE_OK = { requiredField: false, field22: false, opme: false, personalDocument: false };
+const CHECKLIST = {
+  requiredField: true, field22: true, opme: false, personalDocument: true, opmeObs: 'Sem OPME',
+};
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -29,7 +38,19 @@ test('health', async () => {
 
 test('dashboard aih-status', async () => {
   const r = await call('GET', '/dashboard/aih-status');
-  assert.deepEqual(r.body.data, { novas: 2, emTratativas: 2, prontasEnvio: 1, reguladasCore: 2 });
+  assert.deepEqual(r.body.data, {
+    novas: 2,
+    emTratativaPitStop: 0,
+    emTratativaNir: 2,
+    emTratativas: 2,
+    prontasEnvio: 1,
+    enviadasAguardandoRegulacao: 1,
+    aguardandoAgendamento: 1,
+    agendadas: 0,
+    cirurgiasExecutadas: 0,
+    cirurgiasCanceladas: 0,
+    reguladasCore: 2,
+  });
 });
 
 test('dashboard pending-exams ignora urgência e AIH cancelada/duplicada', async () => {
@@ -112,23 +133,29 @@ test('GET /patients/:id e summary', async () => {
   const s = await call('GET', '/patients/2/summary');
   assert.equal(s.body.data.counts.exams.pendentes, 1);
   assert.equal(s.body.data.counts.consultations.pendentes, 1);
+  assert.equal(s.body.data.exams.pendentes[0].aihId, '35260000002'); // cada item traz a sua AIH
+  // Maria tem duas AIHs: o resumo junta os itens das duas
+  const maria = await call('GET', '/patients/1/summary');
+  assert.equal(maria.body.data.counts.exams.pendentes, 1);
 });
 
 test('urgência é somente leitura (409) em AIH, exames, consultas e contatos', async () => {
   const code = 'AIH_URGENCIA_SOMENTE_LEITURA';
-  let r = await call('PATCH', '/aihs/35260000006/status', { status: 'Pronto envio' });
+  let r = await call('PATCH', '/aihs/35260000006/status', { status: 'Pronto para envio' });
   assert.equal(r.status, 409); assert.equal(r.body.error.code, code);
   r = await call('POST', '/aihs/35260000006/duplicate');
   assert.equal(r.status, 409); assert.equal(r.body.error.code, code);
-  r = await call('POST', '/patients/6/exams', { name: 'Teste' });
+  r = await call('POST', '/aihs/35260000006/exams', { name: 'Teste' });
   assert.equal(r.status, 409); assert.equal(r.body.error.code, code);
-  r = await call('POST', '/patients/6/consultations', { specialty: 'Cardiologia' });
+  r = await call('POST', '/aihs/35260000006/consultations', { specialty: 'Cardiologia' });
   assert.equal(r.status, 409);
   r = await call('PATCH', '/exams/9', { status: 'Pendente' });
   assert.equal(r.status, 409);
   r = await call('DELETE', '/exams/9');
   assert.equal(r.status, 409);
-  r = await call('POST', '/patients/6/contacts', { reason: 'Exames', outcome: 'Atendeu' });
+  r = await call('POST', '/aihs/35260000006/contacts', { reason: 'Exames', outcome: 'Atendeu' });
+  assert.equal(r.status, 409); assert.equal(r.body.error.code, code);
+  r = await call('PUT', '/aihs/35260000006/checklist', CHECKLIST);
   assert.equal(r.status, 409); assert.equal(r.body.error.code, code);
 });
 
@@ -171,7 +198,7 @@ test('duplicate: fecha, é irreversível e não vale para cancelada', async () =
   assert.equal(r.body.data.status, 'AIH duplicada');
   r = await call('POST', '/aihs/35260000011/duplicate');
   assert.equal(r.body.error.code, 'AIH_JA_DUPLICADA');
-  r = await call('PATCH', '/aihs/35260000011/status', { status: 'Pronto envio' });
+  r = await call('PATCH', '/aihs/35260000011/status', { status: 'Pronto para envio' });
   assert.equal(r.body.error.code, 'AIH_DUPLICADA_IRREVERSIVEL');
   r = await call('POST', '/aihs/35260000009/duplicate');
   assert.equal(r.body.error.code, 'AIH_CANCELADA_NAO_DUPLICAVEL');
@@ -179,67 +206,362 @@ test('duplicate: fecha, é irreversível e não vale para cancelada', async () =
   assert.equal(r.status, 422);
 });
 
-test('transição automática para "Pronto envio" após concluir pendências', async () => {
+test('transição automática para "Pronto para envio" após concluir pendências', async () => {
   // Carlos (7): único exame pendente; consulta já concluída
   let r = await call('PATCH', '/exams/10', { status: 'Concluído' });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: '35260000008', from: 'Em tratativa pelo NIR', to: 'Pronto envio' }]);
-  assert.equal((await call('GET', '/aihs/35260000008')).body.data.status, 'Pronto envio');
+  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: '35260000008', from: 'Em tratativa pelo NIR', to: 'Pronto para envio' }]);
+  assert.equal((await call('GET', '/aihs/35260000008')).body.data.status, 'Pronto para envio');
 
   // José (2): exame + consulta pendentes -> só promove quando os dois acabarem
   r = await call('PATCH', '/exams/3', { status: 'Concluído' });
   assert.deepEqual(r.body.meta.aihsPromovidas, []);
-  r = await call('PATCH', '/consultations/2', { status: 'Concluída' });
+  r = await call('PATCH', '/consultations/2', { status: 'Concluída', scheduledAt: '2026-12-03' });
   assert.equal(r.body.meta.aihsPromovidas.length, 1);
-  assert.equal((await call('GET', '/aihs/35260000002')).body.data.status, 'Pronto envio');
+  assert.equal((await call('GET', '/aihs/35260000002')).body.data.status, 'Pronto para envio');
+});
+
+test('excluir o último pendente também promove a AIH (e só a AIH do item)', async () => {
+  // Maria (1) tem duas AIHs; os itens pendentes estão na 35260000001 (exame 1 e consulta 1)
+  // setup: checklist todo OK leva a AIH 1 de "Novo sem tratativa" direto a "Em tratativa pelo NIR" (passa pelo PIT STOP)
+  let r = await call('PUT', '/aihs/35260000001/checklist', ALL_OK);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihStatusAlterado, { aihId: '35260000001', from: 'Novo sem tratativa', to: 'Em tratativa pelo NIR' });
+
+  r = await call('DELETE', '/exams/1');
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihsPromovidas, []); // ainda há a consulta pendente
+
+  r = await call('DELETE', '/consultations/1');
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: '35260000001', from: 'Em tratativa pelo NIR', to: 'Pronto para envio' }]);
+  assert.equal((await call('GET', '/aihs/35260000001')).body.data.status, 'Pronto para envio');
+  // a outra AIH da Maria não foi tocada
+  assert.equal((await call('GET', '/aihs/35260000007')).body.data.status, 'Novo sem tratativa');
+});
+
+test('checklist (pit-stop): GET 404 antes, PUT cria e substitui, validação e urgência', async () => {
+  let r = await call('GET', '/aihs/35260000002/checklist');
+  assert.equal(r.status, 404);
+
+  r = await call('PUT', '/aihs/35260000002/checklist', CHECKLIST);
+  assert.equal(r.status, 200);
+  assert.deepEqual(
+    [r.body.data.aihId, r.body.data.requiredField, r.body.data.opme, r.body.data.opmeObs, r.body.data.field22Obs],
+    ['35260000002', true, false, 'Sem OPME', ''],
+  );
+  const id = r.body.data.id;
+
+  r = await call('PUT', '/aihs/35260000002/checklist', { ...CHECKLIST, opme: true, opmeObs: 'Prótese anexada' });
+  assert.equal(r.body.data.id, id); // substitui o mesmo registro (um por AIH)
+  r = await call('GET', '/aihs/35260000002/checklist');
+  assert.deepEqual([r.body.data.opme, r.body.data.opmeObs], [true, 'Prótese anexada']);
+
+  // seed: a AIH 35260000003 já tem checklist
+  assert.equal((await call('GET', '/aihs/35260000003/checklist')).body.data.personalDocument, false);
+
+  assert.equal((await call('PUT', '/aihs/35260000002/checklist', { requiredField: true })).status, 422); // faltam itens
+  assert.equal((await call('PUT', '/aihs/35260000002/checklist', { ...CHECKLIST, extra: 1 })).status, 422); // strict
+  assert.equal((await call('PUT', '/aihs/35260000002/checklist', { ...CHECKLIST, opmeObs: 'x'.repeat(256) })).status, 422);
+  assert.equal((await call('GET', '/aihs/99999999999/checklist')).status, 404);
+});
+
+test('contatos: registram o responsável (usuário logado)', async () => {
+  let r = await call('POST', '/aihs/35260000003/contacts',
+    { reason: 'Exames', outcome: 'Atendeu' }, { 'x-user-id': 'u-42', 'x-user-name': 'Ana Souza' });
+  assert.equal(r.status, 201);
+  assert.deepEqual(r.body.data.operator, { id: 'u-42', name: 'Ana Souza' });
+  const id = r.body.data.id;
+  assert.deepEqual((await call('GET', `/contacts/${id}`)).body.data.operator, { id: 'u-42', name: 'Ana Souza' });
+  assert.deepEqual((await call('GET', '/aihs/35260000003/contacts')).body.data[0].operator, { id: 'u-42', name: 'Ana Souza' });
+
+  // corrigir o resultado não troca o responsável
+  r = await call('PATCH', `/contacts/${id}`, { notes: 'corrigido' }, { 'x-user-id': 'outro' });
+  assert.deepEqual(r.body.data.operator, { id: 'u-42', name: 'Ana Souza' });
+
+  // o responsável não vem do corpo
+  r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu', operator: { id: 'x' } });
+  assert.equal(r.status, 422);
+
+  // sem cabeçalhos, fora de produção: operador de desenvolvimento
+  r = await call('POST', '/aihs/35260000003/contacts', { reason: 'Exames', outcome: 'Atendeu' });
+  assert.equal(r.body.data.operator.id, 'dev');
+
+  // registros antigos (seed) não têm responsável
+  assert.equal((await call('GET', '/contacts/1')).body.data.operator, null);
+});
+
+test('contatos: requisições simultâneas não passam do limite', async () => {
+  // AIH 35260000005 (Luciana): 0 tentativas de "Cirurgia" (limite 3). 8 requisições ao mesmo tempo.
+  const rs = await Promise.all(Array.from({ length: 8 }, () =>
+    call('POST', '/aihs/35260000005/contacts', { reason: 'Cirurgia', outcome: 'Não compareceu' })));
+  assert.equal(rs.filter((r) => r.status === 201).length, 3);
+  assert.equal(rs.filter((r) => r.status === 409).length, 5);
+  const lim = (await call('GET', '/aihs/35260000005/contacts/limits')).body.data.limits.find((l) => l.reason === 'Cirurgia');
+  assert.equal(lim.used, 3);
 });
 
 test('exames: criar, filtrar, validar e remover', async () => {
-  let r = await call('POST', '/patients/1/exams', { name: 'Raio-X', category: 'Imagem' });
+  // A AIH 1 chega aqui em "Pronto para envio" (testes anteriores apagaram os itens pendentes).
+  // Por isso criar um exame pendente a rebaixa, e remover o último pendente a promove de novo.
+  const REBAIXA = { aihId: '35260000001', from: 'Pronto para envio', to: 'Em tratativa pelo NIR' };
+  const PROMOVE = { aihId: '35260000001', from: 'Em tratativa pelo NIR', to: 'Pronto para envio' };
+
+  let r = await call('POST', '/aihs/35260000001/exams', { name: 'Raio-X', category: 'Imagem' });
   assert.equal(r.status, 201);
   assert.equal(r.body.data.status, 'Pendente');
+  assert.equal(r.body.data.aihId, '35260000001');
+  assert.equal(r.body.data.patientId, undefined); // exame pertence à AIH, não ao paciente
+  assert.deepEqual(r.body.meta, { aihStatusAlterado: REBAIXA, aihsPromovidas: [] });
   const id = r.body.data.id;
-  r = await call('GET', '/patients/1/exams?category=Imagem&status=Pendente');
+
+  r = await call('GET', '/aihs/35260000001/exams?category=Imagem&status=Pendente');
   assert.ok(r.body.data.some((e) => e.id === id));
+  // a outra AIH da Maria (35260000007) não enxerga os exames da 35260000001
+  assert.equal((await call('GET', '/aihs/35260000007/exams')).body.data.length, 0);
+  assert.equal((await call('GET', '/aihs/99999999999/exams')).status, 404);
   assert.equal((await call('PATCH', `/exams/${id}`, {})).status, 422);
-  assert.equal((await call('DELETE', `/exams/${id}`)).status, 204);
+
+  r = await call('DELETE', `/exams/${id}`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body, {
+    data: null,
+    meta: { aihStatusAlterado: PROMOVE, aihsPromovidas: [PROMOVE] },
+  });
+  assert.equal((await call('GET', '/aihs/35260000001')).body.data.status, 'Pronto para envio');
   assert.equal((await call('DELETE', `/exams/${id}`)).status, 404);
 });
 
-test('contatos: limites e 409 LIMITE_TENTATIVAS (sem cancelar a AIH)', async () => {
-  let r = await call('GET', '/patients/8/contacts/limits');
+test('contatos: limites e 409 LIMITE_TENTATIVAS (por AIH, sem cancelar a AIH)', async () => {
+  let r = await call('GET', '/aihs/35260000009/contacts/limits');
   const cir = r.body.data.limits.find((l) => l.reason === 'Cirurgia');
   assert.deepEqual([cir.used, cir.limit, cir.reached], [3, 3, true]);
+  assert.equal(r.body.data.aihId, '35260000009');
 
-  r = await call('POST', '/patients/8/contacts', { reason: 'Cirurgia', outcome: 'Não compareceu', aihId: '35260000009' });
+  r = await call('POST', '/aihs/35260000009/contacts', { reason: 'Cirurgia', outcome: 'Não compareceu' });
   assert.equal(r.status, 409);
   assert.equal(r.body.error.code, 'LIMITE_TENTATIVAS');
   assert.equal(r.body.error.details.canCancelAih, true);
+  assert.equal(r.body.error.details.aihId, '35260000009');
   assert.equal((await call('GET', '/aihs/35260000009')).body.data.status, 'AIH cancelada');
 
-  // Exames: 5 tentativas (Maria já tem 2)
+  // Exames: 5 tentativas na AIH 35260000001 (já tem 2)
   for (let i = 0; i < 3; i += 1) {
-    r = await call('POST', '/patients/1/contacts', { reason: 'Exames', outcome: 'Não atendeu', aihId: '35260000001' });
+    r = await call('POST', '/aihs/35260000001/contacts', { reason: 'Exames', outcome: 'Não atendeu' });
     assert.equal(r.status, 201);
   }
   assert.equal(r.body.meta.attempts.reached, true);
-  r = await call('POST', '/patients/1/contacts', { reason: 'Exames', outcome: 'Atendeu' });
+  r = await call('POST', '/aihs/35260000001/contacts', { reason: 'Exames', outcome: 'Atendeu' });
   assert.equal(r.status, 409);
 
-  r = await call('POST', '/patients/2/contacts', { reason: 'Consulta', outcome: 'Atendeu', aihId: '35260000001' });
-  assert.equal(r.status, 422); // AIH de outro paciente
+  // O limite é por AIH: a outra AIH da Maria (35260000007) tem as suas 5 tentativas livres
+  r = await call('POST', '/aihs/35260000007/contacts', { reason: 'Exames', outcome: 'Atendeu' });
+  assert.equal(r.status, 201);
+  assert.deepEqual([r.body.meta.attempts.used, r.body.meta.attempts.remaining], [1, 4]);
+  const other = (await call('GET', '/aihs/35260000007/contacts/limits')).body.data.limits.find((l) => l.reason === 'Exames');
+  assert.equal(other.used, 1);
+
+  // aihId não vem mais no corpo (está na rota); AIH inexistente = 404
+  r = await call('POST', '/aihs/35260000001/contacts', { reason: 'Consulta', outcome: 'Atendeu', aihId: '35260000007' });
+  assert.equal(r.status, 422);
+  assert.equal((await call('POST', '/aihs/99999999999/contacts', { reason: 'Consulta', outcome: 'Atendeu' })).status, 404);
+  assert.equal((await call('GET', '/aihs/99999999999/contacts')).status, 404);
+  assert.equal((await call('GET', '/aihs/99999999999/contacts/limits')).status, 404);
 });
 
 test('consultas: criar e listar', async () => {
-  let r = await call('POST', '/patients/4/consultations', { specialty: 'Anestesiologia' });
+  let r = await call('POST', '/aihs/35260000004/consultations', { specialty: 'Anestesiologia' });
   assert.equal(r.status, 201);
-  r = await call('GET', '/patients/4/consultations');
+  assert.equal(r.body.data.aihId, '35260000004');
+  r = await call('GET', '/aihs/35260000004/consultations');
   assert.equal(r.body.data.length, 2);
+});
+
+test('exames: GET /exams/:id', async () => {
+  let r = await call('GET', '/exams/2');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.id, 2);
+  assert.equal(r.body.data.aihId, '35260000001');
+  assert.equal((await call('GET', '/exams/999999')).status, 404);
+  assert.equal((await call('GET', '/exams/abc')).status, 422);
+});
+
+test('consultas: GET e DELETE /consultations/:id', async () => {
+  let r = await call('POST', '/aihs/35260000005/consultations', { specialty: 'Cardiologia' });
+  assert.equal(r.status, 201);
+  const id = r.body.data.id;
+  assert.equal((await call('GET', `/consultations/${id}`)).body.data.specialty, 'Cardiologia');
+  r = await call('DELETE', `/consultations/${id}`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihsPromovidas, []);
+  assert.equal((await call('GET', `/consultations/${id}`)).status, 404);
+  assert.equal((await call('DELETE', `/consultations/${id}`)).status, 404);
+});
+
+test('contatos: GET, PATCH e DELETE /contacts/:id (remover libera tentativa)', async () => {
+  const used = async () => (await call('GET', '/aihs/35260000004/contacts/limits')).body.data.limits.find((l) => l.reason === 'Consulta').used;
+  const before = await used();
+
+  let r = await call('POST', '/aihs/35260000004/contacts', { reason: 'Consulta', outcome: 'Não atendeu', notes: 'Caixa postal' });
+  assert.equal(r.status, 201);
+  const id = r.body.data.id;
+  assert.equal(await used(), before + 1);
+  assert.equal((await call('GET', `/contacts/${id}`)).body.data.notes, 'Caixa postal');
+
+  r = await call('PATCH', `/contacts/${id}`, { outcome: 'Agendado', notes: 'Retornou a ligação' });
+  assert.equal(r.status, 200);
+  assert.deepEqual([r.body.data.outcome, r.body.data.notes, r.body.data.reason], ['Agendado', 'Retornou a ligação', 'Consulta']);
+  assert.equal(r.body.meta.attempts.used, before + 1);
+
+  assert.equal((await call('PATCH', `/contacts/${id}`, {})).status, 422);                          // nada para atualizar
+  assert.equal((await call('PATCH', `/contacts/${id}`, { reason: 'Cirurgia' })).status, 422);       // motivo é imutável
+  assert.equal((await call('PATCH', `/contacts/${id}`, { outcome: 'Inexistente' })).status, 422);
+
+  assert.equal((await call('DELETE', `/contacts/${id}`)).status, 204);
+  assert.equal(await used(), before);
+  assert.equal((await call('GET', `/contacts/${id}`)).status, 404);
+  assert.equal((await call('PATCH', `/contacts/${id}`, { notes: 'x' })).status, 404);
+  assert.equal((await call('DELETE', `/contacts/${id}`)).status, 404);
+});
+
+test('pit stop: ao marcar um item vai para PIT STOP; com todos marcados vai para NIR (vazia), nunca para "Pronto para envio"', async () => {
+  const aih = '35260000007'; // Maria, "Novo sem tratativa", sem exames nem consultas
+  const status = async () => (await call('GET', `/aihs/${aih}`)).body.data.status;
+  assert.equal(await status(), 'Novo sem tratativa');
+
+  // nenhum item marcado: o status não muda
+  let r = await call('PUT', `/aihs/${aih}/checklist`, NONE_OK);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.meta.aihStatusAlterado, null);
+  assert.equal(await status(), 'Novo sem tratativa');
+
+  // ao menos um item marcado: Em tratativa pelo PIT STOP
+  r = await call('PUT', `/aihs/${aih}/checklist`, CHECKLIST);
+  assert.deepEqual(r.body.meta.aihStatusAlterado, { aihId: aih, from: 'Novo sem tratativa', to: 'Em tratativa pelo PIT STOP' });
+  assert.equal(await status(), 'Em tratativa pelo PIT STOP');
+
+  // todos marcados: Em tratativa pelo NIR, ainda sem exames e consultas
+  r = await call('PUT', `/aihs/${aih}/checklist`, { ...CHECKLIST, opme: true });
+  assert.deepEqual(r.body.meta.aihStatusAlterado, { aihId: aih, from: 'Em tratativa pelo PIT STOP', to: 'Em tratativa pelo NIR' });
+  assert.equal(await status(), 'Em tratativa pelo NIR');
+  assert.equal((await call('GET', `/aihs/${aih}/exams`)).body.data.length, 0);
+  assert.equal((await call('GET', `/aihs/${aih}/consultations`)).body.data.length, 0);
+
+  // repetir o PUT não muda nada; desmarcar itens depois não rebaixa o status
+  r = await call('PUT', `/aihs/${aih}/checklist`, { ...CHECKLIST, opme: true });
+  assert.equal(r.body.meta.aihStatusAlterado, null);
+  r = await call('PUT', `/aihs/${aih}/checklist`, NONE_OK);
+  assert.equal(r.body.meta.aihStatusAlterado, null);
+  assert.equal(await status(), 'Em tratativa pelo NIR');
+});
+
+test('AIH vazia não é promovida: só com ao menos um item e nenhum pendente', async () => {
+  const aih = '35260000007'; // "Em tratativa pelo NIR" e vazia (teste anterior)
+  const status = async () => (await call('GET', `/aihs/${aih}`)).body.data.status;
+
+  // criar e apagar o único exame deixa a AIH vazia: continua em tratativa
+  let r = await call('POST', `/aihs/${aih}/exams`, { name: 'Hemograma', category: 'Laboratorial' });
+  assert.equal(r.status, 201);
+  const examId = r.body.data.id;
+  r = await call('DELETE', `/exams/${examId}`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihsPromovidas, []);
+  assert.equal(await status(), 'Em tratativa pelo NIR');
+
+  // com um item e nenhum pendente: promove
+  r = await call('POST', `/aihs/${aih}/exams`, { name: 'Hemograma', category: 'Laboratorial' });
+  const id = r.body.data.id;
+  r = await call('PATCH', `/exams/${id}`, { status: 'Concluído', scheduledAt: '2026-12-01T09:30:00Z' });
+  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: aih, from: 'Em tratativa pelo NIR', to: 'Pronto para envio' }]);
+  assert.equal(await status(), 'Pronto para envio');
+});
+
+test('exames e consultas: dueDate saiu; scheduledAt é opcional ao criar e obrigatório fora de "Pendente"', async () => {
+  const aih = '35260000004';
+  // dueDate não existe mais (schema strict)
+  let r = await call('POST', `/aihs/${aih}/exams`, { name: 'X', dueDate: '2026-12-10' });
+  assert.equal(r.status, 422);
+
+  // criar sem data: ok (Pendente)
+  r = await call('POST', `/aihs/${aih}/exams`, { name: 'Tomografia', category: 'Imagem' });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.data.scheduledAt, null);
+  const id = r.body.data.id;
+
+  // criar já fora de Pendente sem data: 422
+  r = await call('POST', `/aihs/${aih}/exams`, { name: 'Y', status: 'Concluído' });
+  assert.equal(r.status, 422); assert.equal(r.body.error.code, 'AGENDAMENTO_OBRIGATORIO');
+
+  // sair de Pendente sem data: 422; com data: ok; depois não dá para apagar a data
+  r = await call('PATCH', `/exams/${id}`, { status: 'Em acompanhamento' });
+  assert.equal(r.status, 422); assert.equal(r.body.error.code, 'AGENDAMENTO_OBRIGATORIO');
+  r = await call('PATCH', `/exams/${id}`, { status: 'Em acompanhamento', scheduledAt: '2026-12-15T08:00:00-03:00' });
+  assert.equal(r.status, 200); assert.equal(r.body.data.scheduledAt, '2026-12-15T11:00:00.000Z'); // normalizado para UTC
+  assert.equal((await call('PATCH', `/exams/${id}`, { scheduledAt: '2026-12-15' })).status, 422); // exame exige data e hora
+  r = await call('PATCH', `/exams/${id}`, { status: 'Concluído' }); // usa a data já gravada
+  assert.equal(r.status, 200);
+  r = await call('PATCH', `/exams/${id}`, { scheduledAt: null });
+  assert.equal(r.status, 422);
+
+  // consultas: mesma regra
+  r = await call('POST', `/aihs/${aih}/consultations`, { specialty: 'Cardiologia' });
+  assert.equal(r.status, 201); assert.equal(r.body.data.scheduledAt, null);
+  const cid = r.body.data.id;
+  r = await call('PATCH', `/consultations/${cid}`, { status: 'Concluída' });
+  assert.equal(r.status, 422); assert.equal(r.body.error.code, 'AGENDAMENTO_OBRIGATORIO');
+  r = await call('PATCH', `/consultations/${cid}`, { status: 'Concluída', scheduledAt: '2026-12-16' });
+  assert.equal(r.status, 200);
+});
+
+test('observação: PATCH altera/limpa notes em exame e consulta', async () => {
+  let r = await call('PATCH', '/exams/2', { notes: 'Laudo conferido' });
+  assert.equal(r.status, 200); assert.equal(r.body.data.notes, 'Laudo conferido');
+  r = await call('PATCH', '/exams/2', { notes: null });
+  assert.equal(r.body.data.notes, null);
+  r = await call('PATCH', '/consultations/2', { notes: 'Risco cirúrgico atualizado' });
+  assert.equal(r.status, 200); assert.equal(r.body.data.notes, 'Risco cirúrgico atualizado');
+});
+
+test('"Pronto para envio" volta para "Em tratativa pelo NIR" quando entra item pendente', async () => {
+  const aih = '35260000003'; // Pronto para envio, itens todos concluídos
+  const status = async () => (await call('GET', `/aihs/${aih}`)).body.data.status;
+  assert.equal(await status(), 'Pronto para envio');
+
+  // item já concluído não rebaixa
+  let r = await call('POST', `/aihs/${aih}/exams`, { name: 'Eco', status: 'Concluído', scheduledAt: '2026-12-01T09:30:00Z' });
+  assert.equal(r.status, 201); assert.equal(r.body.meta.aihStatusAlterado, null);
+  assert.equal(await status(), 'Pronto para envio');
+
+  // exame pendente novo rebaixa
+  r = await call('POST', `/aihs/${aih}/exams`, { name: 'Raio-X de coluna' });
+  assert.equal(r.status, 201);
+  assert.deepEqual(r.body.meta.aihStatusAlterado, { aihId: aih, from: 'Pronto para envio', to: 'Em tratativa pelo NIR' });
+  assert.deepEqual(r.body.meta.aihsPromovidas, []);
+  assert.equal(await status(), 'Em tratativa pelo NIR');
+  const examId = r.body.data.id;
+
+  // concluir o pendente promove de novo
+  r = await call('PATCH', `/exams/${examId}`, { status: 'Concluído', scheduledAt: '2026-12-02T14:00:00Z' });
+  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: aih, from: 'Em tratativa pelo NIR', to: 'Pronto para envio' }]);
+
+  // consulta pendente nova também rebaixa; reabrir item concluído idem
+  r = await call('POST', `/aihs/${aih}/consultations`, { specialty: 'Cardiologia' });
+  assert.equal(r.body.meta.aihStatusAlterado.to, 'Em tratativa pelo NIR');
+  await call('DELETE', `/consultations/${r.body.data.id}`);
+  assert.equal(await status(), 'Pronto para envio');
+  r = await call('PATCH', `/exams/${examId}`, { status: 'Pendente' });
+  assert.equal(r.body.meta.aihStatusAlterado.to, 'Em tratativa pelo NIR');
+
+  // restaura "Pronto para envio": o teste de fluxo manual parte desse estado
+  r = await call('PATCH', `/exams/${examId}`, { status: 'Concluído' }); // scheduledAt já está gravado
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.meta.aihsPromovidas, [{ aihId: aih, from: 'Em tratativa pelo NIR', to: 'Pronto para envio' }]);
+  assert.equal(await status(), 'Pronto para envio');
 });
 
 test('lookups e GET /patients/:id/aihs', async () => {
   const l = await call('GET', '/lookups');
-  assert.equal(l.body.data.aihStatuses.length, 8);
+  assert.equal(l.body.data.aihStatuses.length, 12);
   assert.ok(l.body.data.procedures[0].code);
   const a = await call('GET', '/patients/1/aihs');
   assert.equal(a.body.data.length, 2);
@@ -248,6 +570,40 @@ test('lookups e GET /patients/:id/aihs', async () => {
 test('JSON inválido devolve 400', async () => {
   const res = await fetch(`${base}/aihs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{oops' });
   assert.equal(res.status, 400);
+});
+
+test('fluxo manual: enviado -> liberado -> agendado -> cirurgia; transições fora do fluxo dão 409', async () => {
+  const patch = (aih, status) => call('PATCH', `/aihs/${aih}/status`, { status });
+  const next = async (aih) => (await call('GET', `/aihs/${aih}`)).body.data.allowedNextStatuses;
+
+  // Pronto para envio -> Enviado aguardando regulação (não pode pular etapas nem ser pedido pelo status automático)
+  assert.deepEqual(await next('35260000003'), ['Enviado aguardando regulação', 'AIH cancelada']);
+  let r = await patch('35260000003', 'Agendada');
+  assert.equal(r.status, 409); assert.equal(r.body.error.code, 'TRANSICAO_STATUS_INVALIDA');
+  assert.deepEqual(r.body.error.details.allowed, ['Enviado aguardando regulação', 'AIH cancelada']);
+  r = await patch('35260000003', 'Enviado aguardando regulação');
+  assert.equal(r.status, 200); assert.equal(r.body.data.status, 'Enviado aguardando regulação');
+
+  // Enviado -> Aguardando agendamento (liberado pela regulação)
+  r = await patch('35260000004', 'Aguardando agendamento');
+  assert.equal(r.status, 200);
+
+  // Aguardando agendamento -> Agendada -> Cirurgia executada
+  r = await patch('35260000005', 'Agendada');
+  assert.equal(r.status, 200);
+  assert.deepEqual(await next('35260000005'), ['Cirurgia executada', 'Cirurgia cancelada']);
+  r = await patch('35260000005', 'AIH cancelada'); // depois de agendada o desfecho é da cirurgia
+  assert.equal(r.status, 409);
+  r = await patch('35260000005', 'Cirurgia executada');
+  assert.equal(r.status, 200); assert.equal(r.body.data.status, 'Cirurgia executada');
+
+  // status finais: nada mais muda; os automáticos nunca são pedidos à mão
+  assert.deepEqual(await next('35260000005'), []);
+  assert.equal((await patch('35260000005', 'Cirurgia cancelada')).status, 409);
+  assert.equal((await patch('35260000001', 'Em tratativa pelo PIT STOP')).status, 409);
+  assert.equal((await patch('35260000001', 'Pronto para envio')).status, 409);
+  assert.equal((await call('POST', '/aihs/35260000005/duplicate')).body.error.code, 'AIH_FINALIZADA_NAO_DUPLICAVEL');
+  assert.deepEqual(await next('35260000006'), []); // urgência
 });
 
 (async () => {

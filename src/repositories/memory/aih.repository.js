@@ -96,9 +96,9 @@ module.exports = {
     return [...map].map(([status, count]) => ({ status, count }));
   },
 
-  async distinctPatientIds(criteria) {
-    // TODO(postgres): SELECT DISTINCT patient_id FROM aihs WHERE origin = $1 AND status <> ALL($2)
-    return [...new Set(store.aihs.filter((a) => isOpen(a, criteria)).map((a) => a.patientId))];
+  async listOpenIds(criteria) {
+    // TODO(postgres): SELECT id FROM aihs WHERE origin = $1 AND status <> ALL($2)
+    return store.aihs.filter((a) => isOpen(a, criteria)).map((a) => a.id);
   },
 
   async listDuplicateKeys(criteria) {

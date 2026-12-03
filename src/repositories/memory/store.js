@@ -10,10 +10,11 @@ const store = {
   exams: clone(seed.exams),
   consultations: clone(seed.consultations),
   contacts: clone(seed.contacts),
+  checklists: clone(seed.checklists),
 };
 
 const counters = {};
-for (const table of ['patients', 'exams', 'consultations', 'contacts']) {
+for (const table of ['patients', 'exams', 'consultations', 'contacts', 'checklists']) {
   counters[table] = Math.max(0, ...store[table].map((r) => r.id));
 }
 

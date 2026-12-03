@@ -1,18 +1,27 @@
+const oracledb = require('oracledb');
+const env = require('./config/env');
+const { toYmd } = require('./utils/date');
 
-import oracledb from 'oracledb';
-import env from './config/env.js';
+oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
 
-// Inicializa o Oracle Instant Client
-oracledb.initOracleClient({
-  libDir: '/opt/oracle/instantclient'
-});
+// Modo Thick só é necessário para Oracle anterior à 12.1 (ORACLE_CLIENT_LIB_DIR).
+// No modo Thin (padrão do node-oracledb 6+) não precisa de Instant Client.
+let thickInitialized = false;
+function initThickIfNeeded() {
+  if (thickInitialized || !env.ORACLE_CLIENT_LIB_DIR) return;
+  oracledb.initOracleClient({ libDir: env.ORACLE_CLIENT_LIB_DIR });
+  thickInitialized = true;
+}
 
 async function getConnectionOracle() {
-  return await oracledb.getConnection({
+  initThickIfNeeded();
+  const connection = await oracledb.getConnection({
     user: env.ORACLE_USER,
     password: env.ORACLE_PASSWORD,
-    connectString: env.ORACLE_CONNECT_STRING
+    connectString: env.ORACLE_CONNECT_STRING,
   });
+  if (env.ORACLE_CALL_TIMEOUT_MS > 0) connection.callTimeout = env.ORACLE_CALL_TIMEOUT_MS;
+  return connection;
 }
 
 const sql = `
@@ -155,9 +164,8 @@ LISTA_AIH AS (
         AND DOCUMENTO.CD_ATENDIMENTO IS NOT NULL
 
         -- Período de criação da AIH
-        AND TRUNC(DOCUMENTO.DH_CRIACAO) BETWEEN
-            TO_DATE('27/11/2026', 'DD/MM/YYYY')
-            AND TO_DATE('31/12/2026', 'DD/MM/YYYY')
+        AND DOCUMENTO.DH_CRIACAO >= TO_DATE(:data_inicio, 'YYYY-MM-DD')
+        AND DOCUMENTO.DH_CRIACAO <  TO_DATE(:data_fim, 'YYYY-MM-DD') + 1
 
         -- Status dos documentos
         AND DOCUMENTO.TP_STATUS IN (
@@ -178,7 +186,7 @@ BASE AS (
     SELECT
         -- DADOS AIH
         LA.AIH,
-        TRUNC(LA.DATA_AIH) DATA_AIH,
+        LA.DATA_AIH DATA_AIH,
         LA.COD_PROCEDIMENTO,
         LA.PROCEDIMENTO,
         LA.NOME_PRESTADOR SOLICITANTE,
@@ -433,4 +441,18 @@ FROM BASE
 
 ORDER BY DATA_AIH
 `
-export { oracledb, getConnectionOracle, sql };
+/**
+ * Executa o select de AIHs no Oracle (MV). from/to: 'YYYY-MM-DD', inclusivos.
+ * Linhas no formato do select: AIH, DATA_AIH, COD_PROCEDIMENTO, PROCEDIMENTO, ...
+ */
+async function fetchAihsFromOracle({ from, to }) {
+  const connection = await getConnectionOracle();
+  try {
+    const result = await connection.execute(sql, { data_inicio: from, data_fim: to });
+    return result.rows;
+  } finally {
+    await connection.close().catch(() => {});
+  }
+}
+
+module.exports = { oracledb, getConnectionOracle, fetchAihsFromOracle, sql, toYmd };

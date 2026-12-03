@@ -52,6 +52,9 @@ module.exports = {
       })
       .strict(),
   },
+  sync: {
+    body: z.object({ from: dateOnly.optional(), to: dateOnly.optional() }).strict(),
+  },
   updateStatus: {
     params: z.object({ id: aihNumber }),
     body: z.object({ status: z.enum(AIH_STATUS_VALUES) }).strict(),

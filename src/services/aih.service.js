@@ -2,7 +2,7 @@ const {
   aihRepository, examRepository, consultationRepository,
 } = require('../repositories');
 const {
-  AIH_STATUS, ORIGIN, OPEN_AIH_CRITERIA, READINESS_BLOCKING_STATUSES,
+  AIH_STATUS, ORIGIN, OPEN_AIH_CRITERIA, READINESS_BLOCKING_STATUSES, MANUAL_STATUS_TRANSITIONS,
 } = require('../constants');
 const { NotFoundError, ConflictError, ValidationError } = require('../utils/AppError');
 const { buildMeta } = require('../utils/pagination');
@@ -10,7 +10,7 @@ const { findProcedureByCode, normalizeProcedureCode } = require('../utils/sigtap
 const { isUrgencia, isOpenOutpatient, duplicateKey } = require('./aihRules');
 const { getPatientOrFail, assertAihWritable } = require('./guards');
 
-const AIH_ID_REGEX = /^[0-9]{11}$/;
+const AIH_ID_REGEX = /^[0-9]{1,11}$/;
 const VALID_STATUSES = Object.values(AIH_STATUS);
 const VALID_ORIGINS = Object.values(ORIGIN);
 
@@ -75,7 +75,7 @@ function parseRequestedAt(value) {
 function assertCreateBody(body) {
   const details = [];
   if (!AIH_ID_REGEX.test(String(body.id ?? ''))) {
-    details.push({ in: 'body', path: 'id', message: 'O número da AIH deve ter exatamente 11 dígitos' });
+    details.push({ in: 'body', path: 'id', message: 'O número da AIH deve ter de 1 a 11 dígitos' });
   }
   if (!VALID_ORIGINS.includes(body.origin)) {
     details.push({ in: 'body', path: 'origin', message: `Origem deve ser: ${VALID_ORIGINS.join(', ')}` });
@@ -135,6 +135,8 @@ async function getById(id) {
       updatedAt: aih.updatedAt,
       possibleDuplicate: possibleDuplicate(aih, dupSet),
       readOnly: isUrgencia(aih),
+      // próximos status que o usuário pode pedir em PATCH /aihs/:id/status (urgência: nenhum)
+      allowedNextStatuses: isUrgencia(aih) ? [] : [...(MANUAL_STATUS_TRANSITIONS[aih.status] ?? [])],
     },
   };
 }
@@ -218,6 +220,16 @@ async function updateStatus(id, status) {
     ], 'STATUS_INVALIDO_PARA_ORIGEM');
   }
 
+  // Regra 9: só as transições manuais do fluxo; as demais (PIT STOP, NIR, Pronto para envio) são automáticas.
+  const allowed = MANUAL_STATUS_TRANSITIONS[aih.status] ?? [];
+  if (!allowed.includes(status)) {
+    throw new ConflictError(
+      'TRANSICAO_STATUS_INVALIDA',
+      `Não é possível mudar a AIH de "${aih.status}" para "${status}"`,
+      { aihId: id, from: aih.status, to: status, allowed: [...allowed] },
+    );
+  }
+
   const updated = await aihRepository.updateStatus(id, status);
   return { data: updated };
 }
@@ -234,33 +246,87 @@ async function markDuplicate(id) {
   if (aih.status === AIH_STATUS.CANCELADA) {
     throw new ConflictError('AIH_CANCELADA_NAO_DUPLICAVEL', 'AIH cancelada não pode ser marcada como duplicada', { aihId: id });
   }
+  if (aih.status === AIH_STATUS.CIRURGIA_EXECUTADA || aih.status === AIH_STATUS.CIRURGIA_CANCELADA) {
+    throw new ConflictError('AIH_FINALIZADA_NAO_DUPLICAVEL', 'AIH com cirurgia executada ou cancelada não pode ser marcada como duplicada', { aihId: id });
+  }
 
   const updated = await aihRepository.updateStatus(id, AIH_STATUS.DUPLICADA); // irreversível
   return { data: updated };
 }
 
 /**
- * Regra 3: AIH ambulatorial "Em tratativa pelo NIR" vira "Pronto envio" quando o paciente
- * não tem mais exames nem consultas pendentes (e tinha ao menos um exame registrado).
- * Chamado pelos services de exame/consulta após PATCH. Retorna as AIHs promovidas.
+ * Regra 3 (nos dois sentidos). Exames e consultas pertencem à AIH, então a regra olha só a AIH informada.
+ *
+ *  - Promove: AIH ambulatorial "Em tratativa pelo NIR" com pelo menos um item (exame ou consulta) e todos
+ *    concluídos (nenhum pendente nem em acompanhamento) vira "Pronto para envio". AIH sem nenhum item NÃO é promovida: o pit stop confirma os documentos
+ *    (checklist) e a AIH entra em tratativa vazia; é o NIR quem lança os itens. "Vazia" não significa "pronta".
+ *  - Rebaixa: AIH ambulatorial "Pronto para envio" que passa a ter item não concluído (alguém lançou outro exame/consulta
+ *    pendente, ou reabriu um item) volta para "Em tratativa pelo NIR". Só mexe em "Pronto para envio": uma AIH já
+ *    "Enviado aguardando regulação" (ou adiante) não é rebaixada.
+ *
+ * `promote: false` desliga só a promoção (usado na criação: lançar um item concluído numa AIH em tratativa vazia
+ * não deve promovê-la; o NIR ainda pode estar lançando os demais).
+ *
+ * Retorna a transição feita ({ aihId, from, to }) ou null.
  */
-async function promoteReadyForSending(patientId) {
-  if ((await examRepository.count(patientId)) === 0) return [];
+async function reconcileReadiness(aihId, { promote = true } = {}) {
+  const aih = await aihRepository.findById(aihId);
+  if (!aih || aih.origin !== ORIGIN.AMBULATORIAL) return null;
+  const { EM_TRATATIVA_NIR, PRONTO_ENVIO } = AIH_STATUS;
+  if (aih.status !== EM_TRATATIVA_NIR && aih.status !== PRONTO_ENVIO) return null;
 
-  const pendingExams = await examRepository.count(patientId, READINESS_BLOCKING_STATUSES.exams);
-  const pendingConsultations = await consultationRepository.count(patientId, READINESS_BLOCKING_STATUSES.consultations);
-  if (pendingExams > 0 || pendingConsultations > 0) return [];
+  const [pendingExams, pendingConsultations] = await Promise.all([
+    examRepository.count(aihId, READINESS_BLOCKING_STATUSES.exams),
+    consultationRepository.count(aihId, READINESS_BLOCKING_STATUSES.consultations),
+  ]);
+  const hasPending = pendingExams + pendingConsultations > 0;
 
-  const candidates = (await aihRepository.findByPatient(patientId)).filter(
-    (a) => a.origin === ORIGIN.AMBULATORIAL && a.status === AIH_STATUS.EM_TRATATIVA_NIR,
-  );
-
-  const promoted = [];
-  for (const aih of candidates) {
-    await aihRepository.updateStatus(aih.id, AIH_STATUS.PRONTO_ENVIO);
-    promoted.push({ aihId: aih.id, from: AIH_STATUS.EM_TRATATIVA_NIR, to: AIH_STATUS.PRONTO_ENVIO });
+  if (aih.status === PRONTO_ENVIO) {
+    if (!hasPending) return null;
+    await aihRepository.updateStatus(aihId, EM_TRATATIVA_NIR);
+    return { aihId, from: PRONTO_ENVIO, to: EM_TRATATIVA_NIR };
   }
-  return promoted;
+
+  if (!promote || hasPending) return null;
+  const [totalExams, totalConsultations] = await Promise.all([
+    examRepository.count(aihId),
+    consultationRepository.count(aihId),
+  ]);
+  if (totalExams + totalConsultations === 0) return null; // vazia: o NIR ainda vai lançar os itens
+
+  await aihRepository.updateStatus(aihId, PRONTO_ENVIO);
+  return { aihId, from: EM_TRATATIVA_NIR, to: PRONTO_ENVIO };
 }
 
-module.exports = { list, listByPatient, getById, create, updateStatus, markDuplicate, promoteReadyForSending };
+/** meta devolvida por exames/consultas: `aihStatusAlterado` (qualquer sentido) e `aihsPromovidas` (só promoções). */
+function readinessMeta(transition) {
+  return {
+    aihStatusAlterado: transition,
+    aihsPromovidas: transition && transition.to === AIH_STATUS.PRONTO_ENVIO ? [transition] : [],
+  };
+}
+
+/**
+ * Chamado pelo checklist (pit stop). AIH ambulatorial:
+ *  - "Novo sem tratativa" + ao menos um item marcado -> "Em tratativa pelo PIT STOP";
+ *  - "Em tratativa pelo PIT STOP" + os quatro itens marcados -> "Em tratativa pelo NIR"
+ *    (se o primeiro PUT já vier com os quatro marcados, passa pelas duas etapas e a transição devolvida é Novo -> NIR).
+ * Só avança, nunca rebaixa nem mexe em AIH que já está mais adiante, duplicada ou cancelada.
+ * Retorna a transição feita ({ aihId, from, to }) ou null.
+ */
+async function advanceByChecklist(aihId, { anyOk, allOk }) {
+  const aih = await aihRepository.findById(aihId);
+  if (!aih || aih.origin !== ORIGIN.AMBULATORIAL) return null;
+
+  let current = aih.status;
+  if (current === AIH_STATUS.NOVO_SEM_TRATATIVA && anyOk) current = AIH_STATUS.EM_TRATATIVA_PIT_STOP;
+  if (current === AIH_STATUS.EM_TRATATIVA_PIT_STOP && allOk) current = AIH_STATUS.EM_TRATATIVA_NIR;
+  if (current === aih.status) return null;
+
+  await aihRepository.updateStatus(aihId, current);
+  return { aihId, from: aih.status, to: current };
+}
+
+module.exports = {
+  list, listByPatient, getById, create, updateStatus, markDuplicate, reconcileReadiness, readinessMeta, advanceByChecklist,
+};

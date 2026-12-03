@@ -1,8 +1,14 @@
 const { aihRepository, patientRepository } = require('../repositories');
-const { NotFoundError, ConflictError } = require('../utils/AppError');
+const { NotFoundError, ConflictError, ValidationError } = require('../utils/AppError');
 const { isUrgencia } = require('./aihRules');
 
 const READ_ONLY_CODE = 'AIH_URGENCIA_SOMENTE_LEITURA';
+
+async function getAihOrFail(aihId) {
+  const aih = await aihRepository.findById(aihId);
+  if (!aih) throw new NotFoundError('AIH', aihId);
+  return aih;
+}
 
 async function getPatientOrFail(patientId) {
   const patient = await patientRepository.findById(patientId);
@@ -21,16 +27,18 @@ function assertAihWritable(aih) {
   }
 }
 
-/** Regra 1: paciente que só tem AIHs de urgência não aceita escrita (exames, consultas, contatos). */
-async function assertPatientWritable(patientId) {
-  const aihs = await aihRepository.findByPatient(patientId);
-  if (aihs.length > 0 && aihs.every(isUrgencia)) {
-    throw new ConflictError(
-      READ_ONLY_CODE,
-      'O paciente possui apenas AIHs de urgência (somente leitura); alterações não são permitidas.',
-      { patientId },
+/**
+ * Data de agendamento: opcional na criação, obrigatória depois que o item sai de "Pendente".
+ * Recebe o estado FINAL do item (já com o patch aplicado).
+ */
+function assertScheduled({ status, scheduledAt }, requiredStatuses) {
+  if (requiredStatuses.includes(status) && !scheduledAt) {
+    throw new ValidationError(
+      `Informe a data de agendamento (scheduledAt) para o status \"${status}\"`,
+      [{ in: 'body', path: 'scheduledAt', message: 'Data de agendamento obrigatória para este status' }],
+      'AGENDAMENTO_OBRIGATORIO',
     );
   }
 }
 
-module.exports = { getPatientOrFail, assertAihWritable, assertPatientWritable };
+module.exports = { getAihOrFail, getPatientOrFail, assertAihWritable, assertScheduled };

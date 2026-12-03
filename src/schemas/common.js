@@ -2,7 +2,7 @@ const { z } = require('zod');
 const { DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } = require('../constants');
 
 const intId = z.coerce.number().int().positive();
-const aihNumber = z.string().regex(/^\d{11}$/, 'Número da AIH deve ter 11 dígitos');
+const aihNumber = z.string().regex(/^\d{1,11}$/, 'Número da AIH deve ter de 1 a 11 dígitos');
 const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use o formato YYYY-MM-DD').refine(
   (v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v),
   'Data inválida',

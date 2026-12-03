@@ -1,19 +1,20 @@
 const { getPool } = require('./pool');
+const { iso } = require('./helpers');
 
-const COLS = `id, patient_id, name, category, status, to_char(due_date, 'YYYY-MM-DD') AS due_date, notes`;
+const COLS = `id, aih_id, name, category, status, scheduled_at, notes`;
 
 const mapRow = (r) => r && ({
   id: r.id,
-  patientId: r.patient_id,
+  aihId: r.aih_id,
   name: r.name,
   category: r.category,
   status: r.status,
-  dueDate: r.due_date,
+  scheduledAt: iso(r.scheduled_at),
   notes: r.notes,
 });
 
 // Whitelist camelCase -> coluna (o patch vem do cliente, já validado pelo Zod)
-const UPDATABLE = { name: 'name', category: 'category', status: 'status', dueDate: 'due_date', notes: 'notes' };
+const UPDATABLE = { name: 'name', category: 'category', status: 'status', scheduledAt: 'scheduled_at', notes: 'notes' };
 
 /** @type {import('../contracts').ExamRepository} */
 module.exports = {
@@ -22,43 +23,51 @@ module.exports = {
     return mapRow(rows[0]) || null;
   },
 
-  async findByPatient(patientId, { category, status } = {}) {
+  async findByAih(aihId, { category, status } = {}) {
     const { rows } = await getPool().query(
       `SELECT ${COLS} FROM exams
-        WHERE patient_id = $1
+        WHERE aih_id = $1
           AND ($2::text IS NULL OR category = $2)
           AND ($3::text IS NULL OR status = $3)
         ORDER BY id`,
-      [patientId, category ?? null, status ?? null],
+      [aihId, category ?? null, status ?? null],
     );
     return rows.map(mapRow);
   },
 
-  async count(patientId, statuses) {
+  async findByAihIds(aihIds) {
+    const { rows } = await getPool().query(
+      `SELECT ${COLS} FROM exams WHERE aih_id = ANY($1::varchar[]) ORDER BY id`,
+      [aihIds],
+    );
+    return rows.map(mapRow);
+  },
+
+  async count(aihId, statuses) {
     const { rows } = await getPool().query(
       `SELECT count(*)::int AS n FROM exams
-        WHERE patient_id = $1 AND ($2::text[] IS NULL OR status = ANY($2::text[]))`,
-      [patientId, statuses ?? null],
+        WHERE aih_id = $1 AND ($2::text[] IS NULL OR status = ANY($2::text[]))`,
+      [aihId, statuses ?? null],
     );
     return rows[0].n;
   },
 
-  async countByCategory({ status, patientIds }) {
+  async countByCategory({ status, aihIds }) {
     const { rows } = await getPool().query(
       `SELECT category, count(*)::int AS count FROM exams
-        WHERE status = $1 AND patient_id = ANY($2::int[])
+        WHERE status = $1 AND aih_id = ANY($2::varchar[])
         GROUP BY category`,
-      [status, patientIds],
+      [status, aihIds],
     );
     return rows;
   },
 
   async create(data) {
     const { rows } = await getPool().query(
-      `INSERT INTO exams (patient_id, name, category, status, due_date, notes)
+      `INSERT INTO exams (aih_id, name, category, status, scheduled_at, notes)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING ${COLS}`,
-      [data.patientId, data.name, data.category, data.status, data.dueDate ?? null, data.notes ?? null],
+      [data.aihId, data.name, data.category, data.status, data.scheduledAt ?? null, data.notes ?? null],
     );
     return mapRow(rows[0]);
   },
@@ -67,7 +76,7 @@ module.exports = {
     const sets = [];
     const params = [id];
     for (const [key, column] of Object.entries(UPDATABLE)) {
-      if (patch[key] === undefined) continue; // null é valor válido (limpar dueDate/notes)
+      if (patch[key] === undefined) continue; // null é valor válido (limpar scheduledAt/notes)
       params.push(patch[key]);
       sets.push(`${column} = $${params.length}`);
     }

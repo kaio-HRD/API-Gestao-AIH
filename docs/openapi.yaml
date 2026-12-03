@@ -12,28 +12,53 @@ info:
     - **Erro**: `{ "error": { "code", "message", "details?" } }`. O campo `code` é estável e pode ser usado pelo cliente.
     - **Validação** (Zod): `422 VALIDATION_ERROR`, com `details: [{ in, path, message }]`. JSON malformado: `400 INVALID_JSON`.
     - **Paginação**: `page` (padrão 1) e `pageSize` (padrão 20, máximo 100; valores maiores são limitados a 100).
-    - **Autenticação**: ainda **não existe** (o middleware `auth` deixa tudo passar). Quando entrar, será token (JWT/OIDC) com perfis NIR, call center e leitura.
-    - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres`, as rotas de dados respondem `501 NOT_IMPLEMENTED` até os repositórios serem implementados.
+    - **Autenticação**: ainda **não existe** verificação de credencial (o middleware `auth` não bloqueia rotas). Quando entrar, será token (JWT/OIDC) com perfis NIR, call center e leitura.
+      O middleware já preenche o usuário da requisição, usado para gravar o **responsável pelo contato**: fora de produção aceita os cabeçalhos
+      `X-User-Id` e `X-User-Name` (sem eles, usa um operador de desenvolvimento); em produção, enquanto a verificação do token não existir,
+      `POST /aihs/{aihId}/contacts` responde `401 AUTENTICACAO_NECESSARIA`.
+    - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres` os dados vêm do PostgreSQL; as AIHs e pacientes são alimentados pela sincronização com o Oracle (MV) — ver `POST /aihs/sync`.
 
     ## Regras de negócio
     1. **Urgência é somente leitura.** AIH de origem *Urgência* nasce como `Resolvida (urgência)` e não pode ser alterada.
-       Paciente que possui **apenas** AIHs de urgência também não aceita escrita (exames, consultas, contatos).
        Erro: `409 AIH_URGENCIA_SOMENTE_LEITURA`.
     2. **Possível duplicidade.** Ao criar uma AIH *ambulatorial aberta* para o mesmo paciente e o mesmo `procedureCode` de outra já aberta,
        a AIH é criada normalmente e a resposta traz `meta.possibleDuplicate = true`. *AIH ambulatorial aberta* = origem `Ambulatorial`
-       e status diferente de `AIH duplicada` e `AIH cancelada`.
-    3. **Promoção automática.** Ao atualizar um exame ou consulta (`PATCH`), se o paciente não tiver mais exames nem consultas
-       `Pendente` (e tiver ao menos um exame registrado), suas AIHs ambulatoriais `Em tratativa pelo NIR` passam a `Pronto envio`.
-       As AIHs promovidas vêm em `meta.aihsPromovidas`.
-    4. **Limite de tentativas de contato** por motivo: Exames = 5, Consulta = 5, Cirurgia = 3, Não informado = sem limite.
+       e status diferente de `AIH duplicada`, `AIH cancelada`, `Cirurgia executada` e `Cirurgia cancelada`.
+    3. **Promoção automática.** Exames e consultas pertencem à **AIH**. Ao atualizar (`PATCH`) ou remover (`DELETE`) um exame ou consulta,
+       se a AIH ambulatorial `Em tratativa pelo NIR` tiver **pelo menos um item** (exame ou consulta) e **todos concluídos** (nenhum `Pendente` nem `Em acompanhamento`), ela passa a `Pronto para envio`.
+       **AIH sem nenhum exame e sem nenhuma consulta não é promovida**: o pit stop confirma os documentos (checklist), a AIH entra em tratativa vazia
+       e é o NIR quem lança os exames e consultas.
+       As AIHs promovidas vêm em `meta.aihsPromovidas` (o `DELETE` por isso responde `200` com corpo, não `204`).
+       **Sentido inverso:** se a AIH está em `Pronto para envio` e entra um exame/consulta não concluído (`POST`) ou um item é reaberto (`PATCH` para `Pendente`/`Em acompanhamento`),
+       ela volta para `Em tratativa pelo NIR`. Qualquer mudança automática vem em `meta.aihStatusAlterado`. Item já concluído não rebaixa.
+       Só `Pronto para envio` é rebaixada (`Enviado aguardando regulação` e as etapas seguintes não mudam).
+    9. **Data de agendamento** (`scheduledAt`) em exames (**data e hora**, ISO 8601, devolvida em UTC) e consultas (só data, `YYYY-MM-DD`): opcional ao criar, obrigatória para qualquer status diferente de `Pendente`
+       (`422 AGENDAMENTO_OBRIGATORIO`). O exame não tem mais data de vencimento (`dueDate` foi removido).
+    4. **Limite de tentativas de contato** por **AIH** e motivo: Exames = 5, Consulta = 5, Cirurgia = 3, Não informado = sem limite.
+       Contatos pertencem à AIH (`/aihs/{aihId}/contacts`); duas AIHs do mesmo paciente têm limites independentes.
        Ao atingir o limite o registro é bloqueado (`409 LIMITE_TENTATIVAS`); a AIH **não** é cancelada automaticamente.
     5. `Resolvida (urgência)` só é válido para AIHs de origem Urgência.
     6. `createdAt` é sempre gerado pelo servidor.
+    7. **Exames e consultas são da AIH, não do paciente.** São criados e listados em `/aihs/{aihId}/exams` e `/aihs/{aihId}/consultations`;
+       `GET /patients/{id}/summary` reúne os itens de todas as AIHs do paciente (cada item traz o `aihId`).
+    8. **Checklist (pit-stop)** é um por AIH: `GET`/`PUT /aihs/{id}/checklist`. Com os quatro itens marcados como OK, a AIH ambulatorial
+       `Novo sem tratativa` passa a `Em tratativa pelo NIR` (a transição vem em `meta.aihStatusAlterado`). O checklist **nunca** leva a AIH
+       a `Pronto para envio` e desmarcar um item depois não rebaixa o status.
+    10. **Fluxo de status da AIH ambulatorial.**
+       Automáticas (o back muda sozinho; vêm em `meta.aihStatusAlterado`):
+       `Novo sem tratativa` → `Em tratativa pelo PIT STOP` (ao marcar **ao menos um** item do checklist) →
+       `Em tratativa pelo NIR` (com os **quatro** itens marcados; um primeiro `PUT` já completo passa pelas duas etapas) →
+       `Pronto para envio` (todos os exames e consultas concluídos; volta para `Em tratativa pelo NIR` se entrar item não concluído).
+       Manuais (`PATCH /aihs/{id}/status`; qualquer outra combinação responde `409 TRANSICAO_STATUS_INVALIDA` com `details.allowed`):
+       `Pronto para envio` → `Enviado aguardando regulação` (marcado como enviado) → `Aguardando agendamento` (liberado pela regulação) →
+       `Agendada` (marcado agendado) → `Cirurgia executada` **ou** `Cirurgia cancelada`.
+       `AIH cancelada` pode ser marcada até `Aguardando agendamento`. `Cirurgia executada`, `Cirurgia cancelada`, `AIH cancelada` e `AIH duplicada` são finais.
+       `GET /aihs/{id}` devolve `allowedNextStatuses` com as opções manuais do momento.
   contact:
     name: Equipe NIR
 servers:
-  - url: http://localhost:3000/api
-    description: Desenvolvimento local
+  - url: /api
+    description: Mesmo endereço em que a documentação foi aberta
 tags:
   - name: Saúde
     description: Verificação de funcionamento da API.
@@ -44,9 +69,11 @@ tags:
   - name: AIHs
     description: Ciclo de vida das AIHs (listar, criar, mudar status, marcar duplicada).
   - name: Exames
-    description: Exames do paciente.
+    description: Exames da AIH.
   - name: Consultas
-    description: Consultas do paciente.
+    description: Consultas da AIH.
+  - name: Checklist
+    description: Checklist (pit-stop) da AIH.
   - name: Contatos
     description: Tentativas de contato do call center e seus limites.
   - name: Lookups
@@ -79,7 +106,7 @@ paths:
       tags: [Dashboard]
       summary: Contagem de AIHs por etapa
       description: |
-        `reguladasCore` soma os status `Enviado ao CORE` e `Aguardando regulação`.
+        `emTratativas` soma PIT STOP + NIR; `reguladasCore` soma `Enviado aguardando regulação` e `Aguardando agendamento`.
       operationId: getDashboardAihStatus
       responses:
         '200':
@@ -93,9 +120,16 @@ paths:
                     type: object
                     properties:
                       novas: { type: integer, description: "Status `Novo sem tratativa`." }
-                      emTratativas: { type: integer, description: "Status `Em tratativa pelo NIR`." }
-                      prontasEnvio: { type: integer, description: "Status `Pronto envio`." }
-                      reguladasCore: { type: integer, description: "`Enviado ao CORE` + `Aguardando regulação`." }
+                      emTratativaPitStop: { type: integer, description: "Status `Em tratativa pelo PIT STOP`." }
+                      emTratativaNir: { type: integer, description: "Status `Em tratativa pelo NIR`." }
+                      emTratativas: { type: integer, description: "PIT STOP + NIR (soma das duas anteriores)." }
+                      prontasEnvio: { type: integer, description: "Status `Pronto para envio`." }
+                      enviadasAguardandoRegulacao: { type: integer, description: "Status `Enviado aguardando regulação`." }
+                      aguardandoAgendamento: { type: integer, description: "Status `Aguardando agendamento`." }
+                      agendadas: { type: integer, description: "Status `Agendada`." }
+                      cirurgiasExecutadas: { type: integer, description: "Status `Cirurgia executada`." }
+                      cirurgiasCanceladas: { type: integer, description: "Status `Cirurgia cancelada`." }
+                      reguladasCore: { type: integer, description: "`Enviado aguardando regulação` + `Aguardando agendamento`." }
 
   /dashboard/pending-exams:
     get:
@@ -314,6 +348,54 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
+  /aihs/sync:
+    post:
+      tags: [AIHs]
+      summary: Sincronizar AIHs do Oracle (MV) para o PostgreSQL
+      description: |
+        Busca no Oracle as AIHs criadas no período e grava pacientes (upsert por `prontuario`) e AIHs (upsert pelo número).
+        Idempotente. O status definido pelo NIR **não é sobrescrito**; só AIH cancelada no MV vira `AIH cancelada`.
+        Exige `REPOSITORY=postgres`. Sem `from`/`to`, usa os últimos `AIH_SYNC_DAYS_BACK` dias.
+        Respostas de erro: `409 SYNC_REQUER_POSTGRES`, `409 SYNC_EM_ANDAMENTO`, `422 PERIODO_INVALIDO`.
+      operationId: syncAihs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                from: { type: string, format: date, example: '2026-11-25' }
+                to: { type: string, format: date, example: '2026-12-02' }
+      responses:
+        '200':
+          description: Resultado da sincronização.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      from: { type: string, format: date }
+                      to: { type: string, format: date }
+                      fetched: { type: integer, description: Linhas lidas do Oracle. }
+                      inserted: { type: integer }
+                      updated: { type: integer, description: AIHs que já existiam (mesmo sem mudança). }
+                      skipped: { type: integer, description: Linhas inválidas ignoradas. }
+                  meta:
+                    type: object
+                    properties:
+                      skippedReasons: { type: array, items: { type: string }, description: Até 50 motivos. }
+        '409':
+          description: "`SYNC_REQUER_POSTGRES` ou `SYNC_EM_ANDAMENTO`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
   /aihs/{id}:
     get:
       tags: [AIHs]
@@ -339,6 +421,11 @@ paths:
       tags: [AIHs]
       summary: Alterar status da AIH
       description: |
+        Só as transições **manuais** do fluxo são aceitas (veja a regra 10): `Pronto para envio` → `Enviado aguardando regulação` → `Aguardando agendamento`
+        → `Agendada` → `Cirurgia executada` | `Cirurgia cancelada`, além de `AIH cancelada` até `Aguardando agendamento`.
+        `Em tratativa pelo PIT STOP`, `Em tratativa pelo NIR` e `Pronto para envio` são automáticos. Qualquer outra transição: `409 TRANSICAO_STATUS_INVALIDA`
+        (`details`: `from`, `to`, `allowed`). Use `allowedNextStatuses` do `GET /aihs/{id}` para montar os botões.
+
         Restrições:
         - AIH de urgência é somente leitura (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
         - AIH `duplicada` não muda mais de status (`409 AIH_DUPLICADA_IRREVERSIVEL`).
@@ -358,7 +445,7 @@ paths:
               properties:
                 status: { $ref: '#/components/schemas/AihStatus' }
             example:
-              status: Em tratativa pelo NIR
+              status: Enviado aguardando regulação
       responses:
         '200':
           description: AIH atualizada.
@@ -407,13 +494,78 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
-  /patients/{patientId}/exams:
+  /aihs/{id}/checklist:
+    get:
+      tags: [Checklist]
+      summary: Obter o checklist (pit-stop) da AIH
+      description: "`404` se a AIH não existe ou ainda não tem checklist preenchido."
+      operationId: getChecklist
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      responses:
+        '200':
+          description: Checklist.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Checklist' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    put:
+      tags: [Checklist]
+      summary: Criar ou substituir o checklist da AIH
+      description: |
+        Substitui o checklist inteiro (os quatro itens são obrigatórios; observações são opcionais).
+        Bloqueado para AIH de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        Se ao menos um item vier `true` e a AIH ambulatorial estiver em `Novo sem tratativa`, ela passa a `Em tratativa pelo PIT STOP`; com os quatro `true`, a `Em tratativa pelo NIR`
+        (sem exames e consultas; o NIR lança em seguida) e a transição vem em `meta.aihStatusAlterado`. Caso contrário, `null`.
+      operationId: putChecklist
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChecklistPut' }
+            example:
+              requiredField: true
+              field22: true
+              opme: false
+              opmeObs: Sem OPME
+              personalDocument: true
+      responses:
+        '200':
+          description: Checklist gravado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Checklist' }
+                  meta:
+                    type: object
+                    properties:
+                      aihStatusAlterado:
+                        type: object
+                        nullable: true
+                        description: Transição de status feita pelo checklist, ou `null` se o status não mudou.
+                        properties:
+                          aihId: { type: string }
+                          from: { $ref: '#/components/schemas/AihStatus' }
+                          to: { $ref: '#/components/schemas/AihStatus' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{aihId}/exams:
     get:
       tags: [Exames]
-      summary: Listar exames do paciente
+      summary: Listar exames da AIH
       operationId: listExams
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
         - name: category
           in: query
           schema: { $ref: '#/components/schemas/ExamCategory' }
@@ -436,11 +588,11 @@ paths:
         '422': { $ref: '#/components/responses/ValidationError' }
     post:
       tags: [Exames]
-      summary: Criar exame
-      description: Bloqueado se o paciente tiver apenas AIHs de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      summary: Criar exame na AIH
+      description: Bloqueado se a AIH for de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
       operationId: createExam
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       requestBody:
         required: true
         content:
@@ -463,11 +615,28 @@ paths:
         '422': { $ref: '#/components/responses/ValidationError' }
 
   /exams/{id}:
+    get:
+      tags: [Exames]
+      summary: Obter exame
+      operationId: getExam
+      parameters:
+        - $ref: '#/components/parameters/ExamIdPath'
+      responses:
+        '200':
+          description: Exame.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Exam' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
     patch:
       tags: [Exames]
       summary: Atualizar exame
       description: |
-        Informe ao menos um campo. Pode **promover AIHs** a `Pronto envio` (regra 3);
+        Informe ao menos um campo. Pode **promover AIHs** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
       operationId: updateExam
       parameters:
@@ -495,22 +664,33 @@ paths:
     delete:
       tags: [Exames]
       summary: Remover exame
+      description: |
+        Bloqueado se a AIH for de urgência. Remover o último item pendente pode **promover a AIH** a `Pronto para envio` (regra 3);
+        as promovidas vêm em `meta.aihsPromovidas`.
       operationId: deleteExam
       parameters:
         - $ref: '#/components/parameters/ExamIdPath'
       responses:
-        '204': { description: Removido (sem corpo). }
+        '200':
+          description: Removido.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, nullable: true, example: null }
+                  meta: { $ref: '#/components/schemas/PromotionMeta' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ReadOnlyConflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
-  /patients/{patientId}/consultations:
+  /aihs/{aihId}/consultations:
     get:
       tags: [Consultas]
-      summary: Listar consultas do paciente
+      summary: Listar consultas da AIH
       operationId: listConsultations
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       responses:
         '200':
           description: Consultas.
@@ -527,11 +707,11 @@ paths:
         '422': { $ref: '#/components/responses/ValidationError' }
     post:
       tags: [Consultas]
-      summary: Criar consulta
-      description: Bloqueado se o paciente tiver apenas AIHs de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      summary: Criar consulta na AIH
+      description: Bloqueado se a AIH for de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
       operationId: createConsultation
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       requestBody:
         required: true
         content:
@@ -553,19 +733,54 @@ paths:
         '422': { $ref: '#/components/responses/ValidationError' }
 
   /consultations/{id}:
+    get:
+      tags: [Consultas]
+      summary: Obter consulta
+      operationId: getConsultation
+      parameters:
+        - $ref: '#/components/parameters/ConsultationIdPath'
+      responses:
+        '200':
+          description: Consulta.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Consultation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Consultas]
+      summary: Remover consulta
+      description: |
+        Bloqueado se a AIH for de urgência. Remover a última consulta pendente pode **promover a AIH** a `Pronto para envio` (regra 3);
+        as promovidas vêm em `meta.aihsPromovidas`.
+      operationId: deleteConsultation
+      parameters:
+        - $ref: '#/components/parameters/ConsultationIdPath'
+      responses:
+        '200':
+          description: Removida.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, nullable: true, example: null }
+                  meta: { $ref: '#/components/schemas/PromotionMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
     patch:
       tags: [Consultas]
       summary: Atualizar consulta
       description: |
-        Informe ao menos um campo. Pode **promover AIHs** a `Pronto envio` (regra 3);
+        Informe ao menos um campo. Pode **promover AIHs** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
       operationId: updateConsultation
       parameters:
-        - name: id
-          in: path
-          required: true
-          description: ID da consulta.
-          schema: { type: integer, minimum: 1 }
+        - $ref: '#/components/parameters/ConsultationIdPath'
       requestBody:
         required: true
         content:
@@ -587,13 +802,13 @@ paths:
         '409': { $ref: '#/components/responses/ReadOnlyConflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
-  /patients/{patientId}/contacts:
+  /aihs/{aihId}/contacts:
     get:
       tags: [Contatos]
-      summary: Listar tentativas de contato
+      summary: Listar tentativas de contato da AIH
       operationId: listContacts
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       responses:
         '200':
           description: Tentativas de contato.
@@ -612,19 +827,20 @@ paths:
       tags: [Contatos]
       summary: Registrar tentativa de contato
       description: |
-        Valida o limite de tentativas por motivo (regra 4). Se `aihId` for informado, a AIH deve existir,
-        pertencer ao paciente e não ser de urgência. Ao atingir o limite responde `409 LIMITE_TENTATIVAS`
-        com `details.canCancelAih = true` (a AIH não é cancelada automaticamente).
+        Valida o limite de tentativas por **AIH** e motivo (regra 4). A AIH deve existir e não ser de urgência.
+        Ao atingir o limite responde `409 LIMITE_TENTATIVAS` com `details.canCancelAih = true` (a AIH não é cancelada
+        automaticamente). A conferência do limite e a gravação são atômicas: requisições simultâneas para a mesma AIH
+        não passam do limite (AIHs diferentes não se bloqueiam).
+        O **responsável** (`operator`) é o usuário autenticado; não vem no corpo. Sem usuário identificado: `401 AUTENTICACAO_NECESSARIA`.
       operationId: createContact
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/ContactCreate' }
             example:
-              aihId: '35260000001'
               reason: Exames
               outcome: Não atendeu
               notes: Sem resposta
@@ -641,6 +857,11 @@ paths:
                     type: object
                     properties:
                       attempts: { $ref: '#/components/schemas/ContactLimit' }
+        '401':
+          description: Usuário não identificado (`AUTENTICACAO_NECESSARIA`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: "`LIMITE_TENTATIVAS` ou `AIH_URGENCIA_SOMENTE_LEITURA`."
@@ -650,7 +871,7 @@ paths:
               example:
                 error:
                   code: LIMITE_TENTATIVAS
-                  message: 'Limite de 5 tentativas de contato para "Exames" atingido. A AIH pode ser cancelada.'
+                  message: 'Limite de 5 tentativas de contato para "Exames" atingido nesta AIH. A AIH pode ser cancelada.'
                   details:
                     reason: Exames
                     used: 5
@@ -661,13 +882,13 @@ paths:
                     aihId: '35260000001'
         '422': { $ref: '#/components/responses/ValidationError' }
 
-  /patients/{patientId}/contacts/limits:
+  /aihs/{aihId}/contacts/limits:
     get:
       tags: [Contatos]
-      summary: Tentativas usadas e limite por motivo
+      summary: Tentativas usadas e limite por motivo (da AIH)
       operationId: getContactLimits
       parameters:
-        - $ref: '#/components/parameters/PatientIdParam'
+        - $ref: '#/components/parameters/AihIdParam'
       responses:
         '200':
           description: Uso por motivo.
@@ -679,11 +900,75 @@ paths:
                   data:
                     type: object
                     properties:
-                      patientId: { type: integer }
+                      aihId: { type: string }
                       limits:
                         type: array
                         items: { $ref: '#/components/schemas/ContactLimit' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /contacts/{id}:
+    get:
+      tags: [Contatos]
+      summary: Obter tentativa de contato
+      operationId: getContact
+      parameters:
+        - $ref: '#/components/parameters/ContactIdPath'
+      responses:
+        '200':
+          description: Tentativa de contato.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ContactAttempt' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Contatos]
+      summary: Corrigir tentativa de contato
+      description: |
+        Só `outcome` e `notes` podem mudar. Motivo e AIH ficam fixos, para não burlar o limite de
+        tentativas (regra 4). Bloqueado para urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      operationId: updateContact
+      parameters:
+        - $ref: '#/components/parameters/ContactIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ContactUpdate' }
+            example:
+              outcome: Agendado
+              notes: Paciente retornou a ligação
+      responses:
+        '200':
+          description: Tentativa atualizada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ContactAttempt' }
+                  meta:
+                    type: object
+                    properties:
+                      attempts: { $ref: '#/components/schemas/ContactLimit' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Contatos]
+      summary: Remover tentativa de contato
+      description: Remover libera uma tentativa do limite do motivo (regra 4). Bloqueado para urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      operationId: deleteContact
+      parameters:
+        - $ref: '#/components/parameters/ContactIdPath'
+      responses:
+        '204': { description: Removida (sem corpo). }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
   /lookups:
@@ -738,23 +1023,35 @@ components:
       required: true
       description: ID do paciente.
       schema: { type: integer, minimum: 1 }
-    PatientIdParam:
-      name: patientId
-      in: path
-      required: true
-      description: ID do paciente.
-      schema: { type: integer, minimum: 1 }
     AihIdPath:
       name: id
       in: path
       required: true
       description: Número da AIH (11 dígitos).
       schema: { type: string, pattern: '^\d{11}$', example: '35260000001' }
+    AihIdParam:
+      name: aihId
+      in: path
+      required: true
+      description: Número da AIH (1 a 11 dígitos).
+      schema: { type: string, pattern: '^\d{1,11}$', example: '35260000001' }
     ExamIdPath:
       name: id
       in: path
       required: true
       description: ID do exame.
+      schema: { type: integer, minimum: 1 }
+    ConsultationIdPath:
+      name: id
+      in: path
+      required: true
+      description: ID da consulta.
+      schema: { type: integer, minimum: 1 }
+    ContactIdPath:
+      name: id
+      in: path
+      required: true
+      description: ID da tentativa de contato.
       schema: { type: integer, minimum: 1 }
 
   responses:
@@ -777,15 +1074,15 @@ components:
               details:
                 - { in: body, path: id, message: Número da AIH deve ter 11 dígitos }
     ReadOnlyConflict:
-      description: "`AIH_URGENCIA_SOMENTE_LEITURA` — paciente possui apenas AIHs de urgência."
+      description: "`AIH_URGENCIA_SOMENTE_LEITURA` — a AIH é de urgência."
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
           example:
             error:
               code: AIH_URGENCIA_SOMENTE_LEITURA
-              message: O paciente possui apenas AIHs de urgência (somente leitura); alterações não são permitidas.
-              details: { patientId: 8 }
+              message: A AIH 35260000006 é de urgência e está em modo somente leitura (apenas consulta e histórico).
+              details: { aihId: '35260000006' }
 
   schemas:
     # ---------- Enums ----------
@@ -793,10 +1090,14 @@ components:
       type: string
       enum:
         - Novo sem tratativa
+        - Em tratativa pelo PIT STOP
         - Em tratativa pelo NIR
-        - Pronto envio
-        - Enviado ao CORE
-        - Aguardando regulação
+        - Pronto para envio
+        - Enviado aguardando regulação
+        - Aguardando agendamento
+        - Agendada
+        - Cirurgia executada
+        - Cirurgia cancelada
         - AIH cancelada
         - AIH duplicada
         - Resolvida (urgência)
@@ -834,9 +1135,17 @@ components:
     PromotionMeta:
       type: object
       properties:
+        aihStatusAlterado:
+          type: object
+          nullable: true
+          description: Mudança automática de status da AIH (`Em tratativa pelo NIR` <-> `Pronto para envio`; no checklist, `Novo sem tratativa` → PIT STOP → NIR), ou `null`.
+          properties:
+            aihId: { type: string }
+            from: { $ref: '#/components/schemas/AihStatus' }
+            to: { $ref: '#/components/schemas/AihStatus' }
         aihsPromovidas:
           type: array
-          description: AIHs que passaram automaticamente de `Em tratativa pelo NIR` para `Pronto envio`.
+          description: AIHs que passaram automaticamente de `Em tratativa pelo NIR` para `Pronto para envio` (só promoções).
           items:
             type: object
             properties:
@@ -852,7 +1161,7 @@ components:
           properties:
             code:
               type: string
-              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AGENDAMENTO_OBRIGATORIO`, `TRANSICAO_STATUS_INVALIDA`, `AIH_FINALIZADA_NAO_DUPLICAVEL`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
             message: { type: string }
             details:
               description: Informação extra (lista de erros de validação ou objeto de contexto).
@@ -917,6 +1226,10 @@ components:
         createdAt: { type: string, format: date-time }
         possibleDuplicate: { type: boolean }
         readOnly: { type: boolean, description: "`true` para AIH de urgência." }
+        allowedNextStatuses:
+          type: array
+          description: Status que o usuário pode pedir agora em `PATCH /aihs/{id}/status` (vazio para urgência e para AIH em etapa automática ou final).
+          items: { $ref: '#/components/schemas/AihStatus' }
     AihCreate:
       type: object
       additionalProperties: false
@@ -940,11 +1253,11 @@ components:
       type: object
       properties:
         id: { type: integer }
-        patientId: { type: integer }
+        aihId: { type: string, description: AIH a que o exame pertence. }
         name: { type: string }
         category: { $ref: '#/components/schemas/ExamCategory' }
         status: { $ref: '#/components/schemas/ExamStatus' }
-        dueDate: { type: string, format: date, nullable: true }
+        scheduledAt: { type: string, format: date-time, nullable: true, description: Data e hora do agendamento (ISO 8601, UTC). }
         notes: { type: string, nullable: true }
     ExamCreate:
       type: object
@@ -958,7 +1271,7 @@ components:
         status:
           allOf: [{ $ref: '#/components/schemas/ExamStatus' }]
           default: Pendente
-        dueDate: { type: string, format: date }
+        scheduledAt: { type: string, format: date-time, description: "Opcional ao criar; obrigatória se o status for diferente de `Pendente`." }
         notes: { type: string, maxLength: 2000 }
     ExamUpdate:
       type: object
@@ -968,15 +1281,16 @@ components:
         name: { type: string, minLength: 1, maxLength: 200 }
         category: { $ref: '#/components/schemas/ExamCategory' }
         status: { $ref: '#/components/schemas/ExamStatus' }
-        dueDate: { type: string, format: date, nullable: true }
+        scheduledAt: { type: string, format: date-time, nullable: true, description: "Não pode ficar nula se o status final for diferente de `Pendente`." }
         notes: { type: string, maxLength: 2000, nullable: true }
     Consultation:
       type: object
       properties:
         id: { type: integer }
-        patientId: { type: integer }
+        aihId: { type: string, description: AIH a que a consulta pertence. }
         specialty: { type: string }
         status: { $ref: '#/components/schemas/ConsultationStatus' }
+        scheduledAt: { type: string, format: date, nullable: true, description: Data de agendamento. }
         notes: { type: string, nullable: true }
     ConsultationCreate:
       type: object
@@ -987,6 +1301,7 @@ components:
         status:
           allOf: [{ $ref: '#/components/schemas/ConsultationStatus' }]
           default: Pendente
+        scheduledAt: { type: string, format: date, description: "Opcional ao criar; obrigatória se o status for diferente de `Pendente`." }
         notes: { type: string, maxLength: 2000 }
     ConsultationUpdate:
       type: object
@@ -1000,21 +1315,62 @@ components:
       type: object
       properties:
         id: { type: integer }
-        patientId: { type: integer }
-        aihId: { type: string, nullable: true }
+        aihId: { type: string, description: AIH do contato (o limite de tentativas é por AIH e motivo). }
         reason: { $ref: '#/components/schemas/ContactReason' }
         outcome: { $ref: '#/components/schemas/ContactOutcome' }
         notes: { type: string }
+        operator:
+          type: object
+          nullable: true
+          description: Responsável pelo contato (usuário logado). `null` em registros anteriores a esse campo.
+          properties:
+            id: { type: string }
+            name: { type: string }
         createdAt: { type: string, format: date-time }
     ContactCreate:
       type: object
       additionalProperties: false
       required: [reason, outcome]
       properties:
-        aihId: { type: string, pattern: '^\d{11}$', description: AIH relacionada (opcional; deve ser do paciente e não ser de urgência). }
         reason: { $ref: '#/components/schemas/ContactReason' }
         outcome: { $ref: '#/components/schemas/ContactOutcome' }
         notes: { type: string, maxLength: 2000, default: '' }
+    ContactUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        outcome: { $ref: '#/components/schemas/ContactOutcome' }
+        notes: { type: string, maxLength: 2000 }
+    Checklist:
+      type: object
+      description: Checklist (pit-stop) da AIH. Um por AIH.
+      properties:
+        id: { type: integer }
+        aihId: { type: string }
+        requiredField: { type: boolean, description: Campos obrigatórios da AIH preenchidos. }
+        requiredFieldObs: { type: string, maxLength: 255 }
+        field22: { type: boolean, description: Campo 22. }
+        field22Obs: { type: string, maxLength: 255 }
+        opme: { type: boolean, description: OPME. }
+        opmeObs: { type: string, maxLength: 255 }
+        personalDocument: { type: boolean, description: Documento pessoal. }
+        personalDocumentObs: { type: string, maxLength: 255 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ChecklistPut:
+      type: object
+      additionalProperties: false
+      required: [requiredField, field22, opme, personalDocument]
+      properties:
+        requiredField: { type: boolean }
+        requiredFieldObs: { type: string, maxLength: 255, default: '' }
+        field22: { type: boolean }
+        field22Obs: { type: string, maxLength: 255, default: '' }
+        opme: { type: boolean }
+        opmeObs: { type: string, maxLength: 255, default: '' }
+        personalDocument: { type: boolean }
+        personalDocumentObs: { type: string, maxLength: 255, default: '' }
     ContactLimit:
       type: object
       properties:

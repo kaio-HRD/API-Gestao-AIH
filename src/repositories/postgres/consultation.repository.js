@@ -1,16 +1,17 @@
 const { getPool } = require('./pool');
 
-const COLS = 'id, patient_id, specialty, status, notes';
+const COLS = `id, aih_id, specialty, status, to_char(scheduled_at, 'YYYY-MM-DD') AS scheduled_at, notes`;
 
 const mapRow = (r) => r && ({
   id: r.id,
-  patientId: r.patient_id,
+  aihId: r.aih_id,
   specialty: r.specialty,
   status: r.status,
+  scheduledAt: r.scheduled_at,
   notes: r.notes,
 });
 
-const UPDATABLE = { specialty: 'specialty', status: 'status', notes: 'notes' };
+const UPDATABLE = { specialty: 'specialty', status: 'status', scheduledAt: 'scheduled_at', notes: 'notes' };
 
 /** @type {import('../contracts').ConsultationRepository} */
 module.exports = {
@@ -19,29 +20,37 @@ module.exports = {
     return mapRow(rows[0]) || null;
   },
 
-  async findByPatient(patientId) {
+  async findByAih(aihId) {
     const { rows } = await getPool().query(
-      `SELECT ${COLS} FROM consultations WHERE patient_id = $1 ORDER BY id`,
-      [patientId],
+      `SELECT ${COLS} FROM consultations WHERE aih_id = $1 ORDER BY id`,
+      [aihId],
     );
     return rows.map(mapRow);
   },
 
-  async count(patientId, statuses) {
+  async findByAihIds(aihIds) {
+    const { rows } = await getPool().query(
+      `SELECT ${COLS} FROM consultations WHERE aih_id = ANY($1::varchar[]) ORDER BY id`,
+      [aihIds],
+    );
+    return rows.map(mapRow);
+  },
+
+  async count(aihId, statuses) {
     const { rows } = await getPool().query(
       `SELECT count(*)::int AS n FROM consultations
-        WHERE patient_id = $1 AND ($2::text[] IS NULL OR status = ANY($2::text[]))`,
-      [patientId, statuses ?? null],
+        WHERE aih_id = $1 AND ($2::text[] IS NULL OR status = ANY($2::text[]))`,
+      [aihId, statuses ?? null],
     );
     return rows[0].n;
   },
 
   async create(data) {
     const { rows } = await getPool().query(
-      `INSERT INTO consultations (patient_id, specialty, status, notes)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO consultations (aih_id, specialty, status, scheduled_at, notes)
+       VALUES ($1, $2, $3, $4, $5)
        RETURNING ${COLS}`,
-      [data.patientId, data.specialty, data.status, data.notes ?? null],
+      [data.aihId, data.specialty, data.status, data.scheduledAt ?? null, data.notes ?? null],
     );
     return mapRow(rows[0]);
   },
@@ -60,5 +69,10 @@ module.exports = {
       params,
     );
     return mapRow(rows[0]) || null;
+  },
+
+  async remove(id) {
+    const { rowCount } = await getPool().query('DELETE FROM consultations WHERE id = $1', [id]);
+    return rowCount > 0;
   },
 };

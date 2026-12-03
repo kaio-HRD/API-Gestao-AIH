@@ -7,14 +7,19 @@ module.exports = {
     return found ? store.clone(found) : null;
   },
 
-  async findByPatient(patientId) {
-    // TODO(postgres): SELECT * FROM consultations WHERE patient_id = $1 ORDER BY id
-    return store.consultations.filter((c) => c.patientId === patientId).map((c) => store.clone(c));
+  async findByAih(aihId) {
+    // TODO(postgres): SELECT * FROM consultations WHERE aih_id = $1 ORDER BY id
+    return store.consultations.filter((c) => c.aihId === aihId).map((c) => store.clone(c));
   },
 
-  async count(patientId, statuses) {
-    // TODO(postgres): SELECT count(*)::int FROM consultations WHERE patient_id = $1 [AND status = ANY($2)]
-    return store.consultations.filter((c) => c.patientId === patientId && (!statuses || statuses.includes(c.status))).length;
+  async findByAihIds(aihIds) {
+    // TODO(postgres): SELECT * FROM consultations WHERE aih_id = ANY($1) ORDER BY id
+    return store.consultations.filter((c) => aihIds.includes(c.aihId)).map((c) => store.clone(c));
+  },
+
+  async count(aihId, statuses) {
+    // TODO(postgres): SELECT count(*)::int FROM consultations WHERE aih_id = $1 [AND status = ANY($2)]
+    return store.consultations.filter((c) => c.aihId === aihId && (!statuses || statuses.includes(c.status))).length;
   },
 
   async create(data) {
@@ -30,5 +35,13 @@ module.exports = {
     if (!found) return null;
     Object.assign(found, store.clone(patch));
     return store.clone(found);
+  },
+
+  async remove(id) {
+    // TODO(postgres): DELETE FROM consultations WHERE id = $1
+    const idx = store.consultations.findIndex((c) => c.id === id);
+    if (idx === -1) return false;
+    store.consultations.splice(idx, 1);
+    return true;
   },
 };

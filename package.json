@@ -8,7 +8,9 @@
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "smoke": "node scripts/smoke-test.js",
-    "db:seed-sql": "node scripts/generate-seed-sql.js"
+    "db:seed-sql": "node scripts/generate-seed-sql.js",
+    "sync:mock": "node scripts/sync-mock.js",
+    "sync:mock:dry": "node scripts/sync-mock.js --dry-run"
   },
   "engines": {
     "node": ">=20"

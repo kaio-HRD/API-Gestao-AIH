@@ -7,23 +7,28 @@ module.exports = {
     return found ? store.clone(found) : null;
   },
 
-  async findByPatient(patientId, { category, status } = {}) {
-    // TODO(postgres): SELECT * FROM exams WHERE patient_id = $1 [AND category = $2] [AND status = $3] ORDER BY id
+  async findByAih(aihId, { category, status } = {}) {
+    // TODO(postgres): SELECT * FROM exams WHERE aih_id = $1 [AND category = $2] [AND status = $3] ORDER BY id
     return store.exams
-      .filter((e) => e.patientId === patientId && (!category || e.category === category) && (!status || e.status === status))
+      .filter((e) => e.aihId === aihId && (!category || e.category === category) && (!status || e.status === status))
       .map((e) => store.clone(e));
   },
 
-  async count(patientId, statuses) {
-    // TODO(postgres): SELECT count(*)::int FROM exams WHERE patient_id = $1 [AND status = ANY($2)]
-    return store.exams.filter((e) => e.patientId === patientId && (!statuses || statuses.includes(e.status))).length;
+  async findByAihIds(aihIds) {
+    // TODO(postgres): SELECT * FROM exams WHERE aih_id = ANY($1) ORDER BY id
+    return store.exams.filter((e) => aihIds.includes(e.aihId)).map((e) => store.clone(e));
   },
 
-  async countByCategory({ status, patientIds }) {
-    // TODO(postgres): SELECT category, count(*)::int FROM exams WHERE status = $1 AND patient_id = ANY($2) GROUP BY category
+  async count(aihId, statuses) {
+    // TODO(postgres): SELECT count(*)::int FROM exams WHERE aih_id = $1 [AND status = ANY($2)]
+    return store.exams.filter((e) => e.aihId === aihId && (!statuses || statuses.includes(e.status))).length;
+  },
+
+  async countByCategory({ status, aihIds }) {
+    // TODO(postgres): SELECT category, count(*)::int FROM exams WHERE status = $1 AND aih_id = ANY($2) GROUP BY category
     const map = new Map();
     for (const e of store.exams) {
-      if (e.status !== status || !patientIds.includes(e.patientId)) continue;
+      if (e.status !== status || !aihIds.includes(e.aihId)) continue;
       map.set(e.category, (map.get(e.category) || 0) + 1);
     }
     return [...map].map(([category, count]) => ({ category, count }));

@@ -155,12 +155,12 @@ module.exports = {
     return rows;
   },
 
-  async distinctPatientIds({ origin, excludeStatuses }) {
+  async listOpenIds({ origin, excludeStatuses }) {
     const { rows } = await getPool().query(
-      'SELECT DISTINCT patient_id FROM aihs WHERE origin = $1 AND status <> ALL($2::text[])',
+      'SELECT id FROM aihs WHERE origin = $1 AND status <> ALL($2::text[])',
       [origin, excludeStatuses],
     );
-    return rows.map((r) => r.patient_id);
+    return rows.map((r) => r.id);
   },
 
   async listDuplicateKeys({ origin, excludeStatuses }) {

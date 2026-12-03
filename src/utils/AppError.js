@@ -32,10 +32,16 @@ class ValidationError extends AppError {
   }
 }
 
+class UnauthorizedError extends AppError {
+  constructor(code = 'AUTENTICACAO_NECESSARIA', message = 'Autenticação necessária') {
+    super(401, code, message);
+  }
+}
+
 class NotImplementedError extends AppError {
   constructor(what) {
     super(501, 'NOT_IMPLEMENTED', `Repositório PostgreSQL ainda não implementado: ${what}`);
   }
 }
 
-module.exports = { AppError, NotFoundError, ConflictError, ValidationError, NotImplementedError };
+module.exports = { AppError, NotFoundError, ConflictError, ValidationError, UnauthorizedError, NotImplementedError };

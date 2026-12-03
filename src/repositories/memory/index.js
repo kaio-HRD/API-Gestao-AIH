@@ -4,4 +4,5 @@ module.exports = {
   examRepository: require('./exam.repository'),
   consultationRepository: require('./consultation.repository'),
   contactRepository: require('./contact.repository'),
+  checklistRepository: require('./checklist.repository'),
 };

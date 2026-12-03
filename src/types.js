@@ -2,7 +2,7 @@
  * Formatos de dados (JSDoc). Este arquivo só documenta; não exporta nada.
  *
  * @typedef {'Ambulatorial'|'Urgência'} Origin
- * @typedef {'Novo sem tratativa'|'Em tratativa pelo NIR'|'Pronto envio'|'Enviado ao CORE'|'Aguardando regulação'|'AIH cancelada'|'AIH duplicada'|'Resolvida (urgência)'} AihStatus
+ * @typedef {'Novo sem tratativa'|'Em tratativa pelo PIT STOP'|'Em tratativa pelo NIR'|'Pronto para envio'|'Enviado aguardando regulação'|'Aguardando agendamento'|'Agendada'|'Cirurgia executada'|'Cirurgia cancelada'|'AIH cancelada'|'AIH duplicada'|'Resolvida (urgência)'} AihStatus
  * @typedef {'Imagem'|'Laboratorial'|'Não classificado'} ExamCategory
  * @typedef {'Pendente'|'Em acompanhamento'|'Concluído'} ExamStatus
  * @typedef {'Pendente'|'Em acompanhamento'|'Concluída'} ConsultationStatus
@@ -34,28 +34,43 @@
  *
  * @typedef {Object} Exam
  * @property {number} id
- * @property {number} patientId
+ * @property {string} aihId          exames pertencem à AIH
  * @property {string} name
  * @property {ExamCategory} category
  * @property {ExamStatus} status
- * @property {string|null} dueDate   YYYY-MM-DD
+ * @property {string|null} scheduledAt   data e hora do agendamento, ISO 8601 UTC (obrigatória fora de "Pendente")
  * @property {string|null} notes
  *
  * @typedef {Object} Consultation
  * @property {number} id
- * @property {number} patientId
+ * @property {string} aihId          consultas pertencem à AIH
  * @property {string} specialty
  * @property {ConsultationStatus} status
+ * @property {string|null} scheduledAt   data de agendamento, YYYY-MM-DD (obrigatória fora de "Pendente")
  * @property {string|null} notes
  *
  * @typedef {Object} ContactAttempt
  * @property {number} id
- * @property {number} patientId
- * @property {string|null} aihId
+ * @property {string} aihId          contatos pertencem à AIH (o limite de tentativas é por AIH e motivo)
  * @property {ContactReason} reason
  * @property {ContactOutcome} outcome
  * @property {string} notes
  * @property {string} createdAt      ISO 8601, gerado pelo servidor
+ * @property {{id: string, name: string}|null} operator   quem registrou (usuário logado); null em registros antigos
+ *
+ * @typedef {Object} ChecklistAih      checklist (pit-stop) da AIH; um por AIH
+ * @property {number} id
+ * @property {string} aihId
+ * @property {boolean} requiredField          campos obrigatórios da AIH preenchidos (coluna required_fild)
+ * @property {string} requiredFieldObs
+ * @property {boolean} field22                campo 22 (coluna fild_22)
+ * @property {string} field22Obs
+ * @property {boolean} opme                   OPME
+ * @property {string} opmeObs
+ * @property {boolean} personalDocument       documento pessoal
+ * @property {string} personalDocumentObs
+ * @property {string} createdAt
+ * @property {string} updatedAt
  *
  * @typedef {Object} OpenAihCriteria
  * @property {Origin} origin

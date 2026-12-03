@@ -9,18 +9,25 @@ async function aihStatus() {
   return {
     data: {
       novas: count(AIH_STATUS.NOVO_SEM_TRATATIVA),
-      emTratativas: count(AIH_STATUS.EM_TRATATIVA_NIR),
+      emTratativaPitStop: count(AIH_STATUS.EM_TRATATIVA_PIT_STOP),
+      emTratativaNir: count(AIH_STATUS.EM_TRATATIVA_NIR),
+      emTratativas: count(AIH_STATUS.EM_TRATATIVA_PIT_STOP) + count(AIH_STATUS.EM_TRATATIVA_NIR), // PIT STOP + NIR
       prontasEnvio: count(AIH_STATUS.PRONTO_ENVIO),
-      reguladasCore: CORE_REGULATION_STATUSES.reduce((sum, s) => sum + count(s), 0),
+      enviadasAguardandoRegulacao: count(AIH_STATUS.ENVIADO_AGUARDANDO_REGULACAO),
+      aguardandoAgendamento: count(AIH_STATUS.AGUARDANDO_AGENDAMENTO),
+      agendadas: count(AIH_STATUS.AGENDADA),
+      cirurgiasExecutadas: count(AIH_STATUS.CIRURGIA_EXECUTADA),
+      cirurgiasCanceladas: count(AIH_STATUS.CIRURGIA_CANCELADA),
+      reguladasCore: CORE_REGULATION_STATUSES.reduce((sum, s) => sum + count(s), 0), // enviadas + aguardando agendamento
     },
   };
 }
 
-/** Exames pendentes por categoria, só de pacientes com AIH ambulatorial aberta (cada paciente conta uma vez). */
+/** Exames pendentes por categoria, só de AIHs ambulatoriais abertas. */
 async function pendingExams() {
-  const patientIds = await aihRepository.distinctPatientIds(OPEN_AIH_CRITERIA);
-  const rows = patientIds.length
-    ? await examRepository.countByCategory({ status: EXAM_STATUS.PENDENTE, patientIds })
+  const aihIds = await aihRepository.listOpenIds(OPEN_AIH_CRITERIA);
+  const rows = aihIds.length
+    ? await examRepository.countByCategory({ status: EXAM_STATUS.PENDENTE, aihIds })
     : [];
   const count = (category) => rows.find((r) => r.category === category)?.count ?? 0;
 

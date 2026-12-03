@@ -1,4 +1,4 @@
-const { patientRepository, examRepository, consultationRepository } = require('../repositories');
+const { patientRepository, aihRepository, examRepository, consultationRepository } = require('../repositories');
 const { EXAM_STATUS, CONSULTATION_STATUS } = require('../constants');
 const { formatCpf } = require('../utils/text');
 const { buildMeta } = require('../utils/pagination');
@@ -23,13 +23,13 @@ function groupBy(items, statusMap) {
 
 const counts = (grouped) => Object.fromEntries(Object.entries(grouped).map(([k, v]) => [k, v.length]));
 
-/** Exames e consultas por situação: pendentes, em acompanhamento, concluídos. */
+/** Exames e consultas por situação (pendentes, em acompanhamento, concluídos) de todas as AIHs do paciente; cada item traz o aihId. */
 async function summary(id) {
   await getPatientOrFail(id);
-  const [exams, consultations] = await Promise.all([
-    examRepository.findByPatient(id),
-    consultationRepository.findByPatient(id),
-  ]);
+  const aihIds = (await aihRepository.findByPatient(id)).map((a) => a.id);
+  const [exams, consultations] = aihIds.length
+    ? await Promise.all([examRepository.findByAihIds(aihIds), consultationRepository.findByAihIds(aihIds)])
+    : [[], []];
 
   const examGroups = groupBy(exams, {
     pendentes: EXAM_STATUS.PENDENTE,

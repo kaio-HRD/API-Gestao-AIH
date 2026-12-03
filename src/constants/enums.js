@@ -2,10 +2,14 @@
 
 const AIH_STATUS = Object.freeze({
   NOVO_SEM_TRATATIVA: 'Novo sem tratativa',
+  EM_TRATATIVA_PIT_STOP: 'Em tratativa pelo PIT STOP',
   EM_TRATATIVA_NIR: 'Em tratativa pelo NIR',
-  PRONTO_ENVIO: 'Pronto envio',
-  ENVIADO_CORE: 'Enviado ao CORE',
-  AGUARDANDO_REGULACAO: 'Aguardando regulação',
+  PRONTO_ENVIO: 'Pronto para envio',
+  ENVIADO_AGUARDANDO_REGULACAO: 'Enviado aguardando regulação',
+  AGUARDANDO_AGENDAMENTO: 'Aguardando agendamento',
+  AGENDADA: 'Agendada',
+  CIRURGIA_EXECUTADA: 'Cirurgia executada',
+  CIRURGIA_CANCELADA: 'Cirurgia cancelada',
   CANCELADA: 'AIH cancelada',
   DUPLICADA: 'AIH duplicada',
   RESOLVIDA_URGENCIA: 'Resolvida (urgência)',
