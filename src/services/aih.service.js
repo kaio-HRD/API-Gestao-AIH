@@ -34,6 +34,7 @@ function toListItem(aih, dupSet) {
     highCost: aih.highCost,
     status: aih.status,
     createdAt: aih.createdAt,
+    requestedAt: aih.requestedAt,
     origin: aih.origin,
     possibleDuplicate: possibleDuplicate(aih, dupSet),
   };

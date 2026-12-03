@@ -15,12 +15,12 @@ const AIH_STATUS = Object.freeze({
   RESOLVIDA_URGENCIA: 'Resolvida (urgência)',
 });
 
-const ORIGIN = Object.freeze({ AMBULATORIAL: 'Ambulatorial', URGENCIA: 'Urgência' });
+const ORIGIN = Object.freeze({ AMBULATORIAL: 'Ambulatorial', URGENCIA: 'Urgência', INTERNAÇÃO: 'Internação' });
 
 const EXAM_CATEGORY = Object.freeze({
   IMAGEM: 'Imagem',
   LABORATORIAL: 'Laboratorial',
-  NAO_CLASSIFICADO: 'Não classificado',
+  OUTROS: 'outros',
 });
 
 const EXAM_STATUS = Object.freeze({

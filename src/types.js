@@ -3,7 +3,7 @@
  *
  * @typedef {'Ambulatorial'|'Urgência'} Origin
  * @typedef {'Novo sem tratativa'|'Em tratativa pelo PIT STOP'|'Em tratativa pelo NIR'|'Pronto para envio'|'Enviado aguardando regulação'|'Aguardando agendamento'|'Agendada'|'Cirurgia executada'|'Cirurgia cancelada'|'AIH cancelada'|'AIH duplicada'|'Resolvida (urgência)'} AihStatus
- * @typedef {'Imagem'|'Laboratorial'|'Não classificado'} ExamCategory
+ * @typedef {'Imagem'|'Laboratorial'|'outros'} ExamCategory
  * @typedef {'Pendente'|'Em acompanhamento'|'Concluído'} ExamStatus
  * @typedef {'Pendente'|'Em acompanhamento'|'Concluída'} ConsultationStatus
  * @typedef {'Exames'|'Consulta'|'Cirurgia'|'Não informado'} ContactReason

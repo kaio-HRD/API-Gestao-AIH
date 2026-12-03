@@ -33,8 +33,8 @@ async function pendingExams() {
 
   const imagem = count(EXAM_CATEGORY.IMAGEM);
   const laboratorial = count(EXAM_CATEGORY.LABORATORIAL);
-  const naoClassificado = count(EXAM_CATEGORY.NAO_CLASSIFICADO);
-  return { data: { imagem, laboratorial, naoClassificado, total: imagem + laboratorial + naoClassificado } };
+  const outros = count(EXAM_CATEGORY.NAO_CLASSIFICADO);
+  return { data: { imagem, laboratorial, outros, total: imagem + laboratorial + outros } };
 }
 
 module.exports = { aihStatus, pendingExams };

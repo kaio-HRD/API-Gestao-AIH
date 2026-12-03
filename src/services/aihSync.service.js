@@ -18,10 +18,13 @@ function fetchRows(range) {
  * CONFIRMAR essa regra: se internação deve ser tratada de outra forma, ajuste aqui.
  */
 const ORIGIN_MAP = {
-  'INTERNAÇÃO': ORIGIN.AMBULATORIAL,
+  INTERNACAO: ORIGIN.INTERNAÇÃO,
   AMBULATORIO: ORIGIN.AMBULATORIAL,
   URGENCIA: ORIGIN.URGENCIA,
 };
+
+const normKey = (v) =>
+  String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().trim();
 
 const MAX = { procedure: 255, specialty: 120, doctor: 200, name: 200, city: 120, unit: 120 };
 const cut = (v, n) => (v == null ? null : String(v).trim().slice(0, n) || null);
@@ -39,12 +42,12 @@ function mapRow(row) {
   const procedureCode = normalizeProcedureCode(row.COD_PROCEDIMENTO ?? '');
   if (!row.COD_PROCEDIMENTO || procedureCode.length > 14) return { skip: `AIH ${id} com procedimento inválido` };
 
-  const origin = ORIGIN_MAP[String(row.ORIGEM_AIH ?? '').toUpperCase()] ?? ORIGIN.AMBULATORIAL;
+  const origin = ORIGIN_MAP[normKey(row.ORIGEM_AIH)] ?? ORIGIN.AMBULATORIAL;
   const sourceStatus = String(row.STATUS_AIH ?? '').toUpperCase();
 
-  // Regra 5: urgência nasce "Resolvida (urgência)"; ambulatorial: cancelada no MV -> cancelada.
+  // Regra 5: urgência e internação nasce "Resolvida (urgência)"; ambulatorial: cancelada no MV -> cancelada.
   let status = AIH_STATUS.NOVO_SEM_TRATATIVA;
-  if (origin === ORIGIN.URGENCIA) status = AIH_STATUS.RESOLVIDA_URGENCIA;
+  if (origin === ORIGIN.URGENCIA || origin === ORIGIN.INTERNAÇÃO) status = AIH_STATUS.RESOLVIDA_URGENCIA;
   else if (sourceStatus === 'CANCELADO') status = AIH_STATUS.CANCELADA;
 
   // CPF: 11 dígitos (repõe zeros à esquerda perdidos); fora disso, null

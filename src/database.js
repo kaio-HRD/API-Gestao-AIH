@@ -176,7 +176,7 @@ LISTA_AIH AS (
         )
 
         -- Tipo de atendimento
-        AND A.TP_ATENDIMENTO IN ('I')
+        AND A.TP_ATENDIMENTO IN ('I', 'U', 'A')
 
         -- Empresas
         AND A.CD_MULTI_EMPRESA IN (1, 2)
