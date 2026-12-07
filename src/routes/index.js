@@ -20,8 +20,11 @@ router.use(require('./aihs.routes'));
 router.use(require('./checklists.routes'));
 router.use(require('./exams.routes'));
 router.use(require('./consultations.routes'));
+router.use(require('./surgeries.routes'));
 router.use(require('./contacts.routes'));
 router.use(require('./lookups.routes'));
+router.use(require('./procedures.routes'));
+router.use(require('./schedulingItems.routes'));
 router.use(require('./users.routes'));
 
 module.exports = router;

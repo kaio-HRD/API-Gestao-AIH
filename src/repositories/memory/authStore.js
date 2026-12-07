@@ -18,6 +18,8 @@ if (env.NODE_ENV !== 'production') {
     ['pitstop', 'Teste PIT STOP', 'PITSTOP'],
     ['callcenter', 'Teste Call center', 'CALLCENTER'],
     ['nir', 'Teste NIR', 'NIR'],
+    ['auditor', 'Teste Auditor', 'AUDITOR'],
+    ['auditormaster', 'Teste Auditor Master', 'AUDITOR_MASTER'],
   ];
   seed.forEach(([username, name, roleCode], i) => {
     users.push({

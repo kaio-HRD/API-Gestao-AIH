@@ -1,8 +1,6 @@
 services:
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/hrd-ti/api-gestao-aih:latest
     container_name: gestao-aih
     restart: unless-stopped
 
@@ -10,46 +8,104 @@ services:
       - "5500:3000"
 
     environment:
+      TZ: America/Campo_Grande
       NODE_ENV: production
-      # obrigatório em produção (mín. 32 caracteres): defina no .env do servidor, ex.: openssl rand -hex 48
+      PORT: 3000
+
       JWT_SECRET: ${JWT_SECRET:?defina JWT_SECRET no .env}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
-      LD_LIBRARY_PATH: /opt/oracle/instantclient
-      TZ: America/Campo_Grande
-      # host = nome do serviço (db), não localhost
+
+      REPOSITORY: ${REPOSITORY:-postgres}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+
       DATABASE_URL: postgres://${POSTGRES_USER:-nir}:${POSTGRES_PASSWORD:-nir}@db:5432/${POSTGRES_DB:-nir}
 
+      LD_LIBRARY_PATH: /opt/oracle/instantclient
+      ORACLE_USER: ${ORACLE_USER}
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD}
+      ORACLE_CONNECT_STRING: ${ORACLE_CONNECT_STRING}
+      ORACLE_CALL_TIMEOUT_MS: ${ORACLE_CALL_TIMEOUT_MS:-60000}
+      ORACLE_CLIENT_LIB_DIR: ${ORACLE_CLIENT_LIB_DIR:-/opt/oracle/instantclient}
+      AIH_SYNC_SCHEDULE: ${AIH_SYNC_SCHEDULE:-false}
+      AIH_SYNC_TZ: ${AIH_SYNC_TZ:-America/Campo_Grande}
+      AIH_SYNC_SOURCE: ${AIH_SYNC_SOURCE:-oracle}
+
     volumes:
-      - ./data:/app/data
-      - ./saida:/app/saida
+      - /srv/nir/data:/app/data
+      - /srv/nir/saida:/app/saida
 
     depends_on:
       db:
         condition: service_healthy
 
     networks:
+      # - proxy
       - app-network
 
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.nir.rule=Host(`nir.hrd.local`) && PathPrefix(`/api`)"
+      - "traefik.http.routers.nir.entrypoints=web"
+      - "traefik.http.services.nir.loadbalancer.server.port=3000"
+
   db:
-    image: postgres:16-alpine
+    build:
+      context: ./db
+    image: postgres:16
     container_name: nir-postgres
+    restart: unless-stopped
+
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nir}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nir}
       POSTGRES_DB: ${POSTGRES_DB:-nir}
       TZ: America/Campo_Grande
-    ports:
-      - "5432:5432"
+
     volumes:
       - nir_pgdata:/var/lib/postgresql/data
-      # Executados só na primeira inicialização do volume (ordem alfabética)
-      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
-      # - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nir} -d ${POSTGRES_DB:-nir}"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+    networks:
+      - app-network
+
+  # ---------- BACKUP ----------
+  pgbackup:
+    image: prodrigestivill/postgres-backup-local:16
+    container_name: nir-pgbackup
+    restart: unless-stopped
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    environment:
+      TZ: America/Campo_Grande
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-nir}
+      POSTGRES_USER: ${POSTGRES_USER:-nir}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nir}
+      POSTGRES_EXTRA_OPTS: "-Fc"
+
+      # Todo dia às 02:00 (formato cron de 6 campos: seg min hora dia mes dia-semana)
+      SCHEDULE: "0 0 2 * * *"
+
+      BACKUP_KEEP_DAYS: 14
+      BACKUP_KEEP_WEEKS: 8
+      BACKUP_KEEP_MONTHS: 12
+
+      # Opcional: aviso de sucesso (healthchecks.io). Se não usar, deixe vazio.
+      HEALTHCHECK_PORT: 8080
+
+    volumes:
+      - /srv/nir/backups:/backups
+
     networks:
       - app-network
 
@@ -57,5 +113,7 @@ volumes:
   nir_pgdata:
 
 networks:
+  # proxy:
+  #   external: true
   app-network:
     driver: bridge

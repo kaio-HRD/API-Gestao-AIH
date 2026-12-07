@@ -1,14 +1,17 @@
 const {
-  aihRepository, examRepository, consultationRepository,
+  aihRepository, examRepository, consultationRepository, procedureRepository,
 } = require('../repositories');
 const {
-  AIH_STATUS, ORIGIN, OPEN_AIH_CRITERIA, READINESS_BLOCKING_STATUSES, MANUAL_STATUS_TRANSITIONS,
+  AIH_STATUS, ORIGIN, OPEN_AIH_CRITERIA, READINESS_BLOCKING_STATUSES, REVERTIBLE_AIH_STATUSES,
 } = require('../constants');
 const { NotFoundError, ConflictError, ValidationError } = require('../utils/AppError');
 const { buildMeta } = require('../utils/pagination');
-const { findProcedureByCode, normalizeProcedureCode } = require('../utils/sigtap');
-const { isUrgencia, isOpenOutpatient, duplicateKey } = require('./aihRules');
-const { getPatientOrFail, assertAihWritable } = require('./guards');
+const { normalizeProcedureCode } = require('../utils/sigtap');
+const { buildStatusPeriods } = require('../utils/statusHistory');
+const {
+  isUrgencia, isOpenOutpatient, duplicateKey, allowedStatusTransitions, canRevertAih,
+} = require('./aihRules');
+const { getPatientOrFail, getAihOrFail, assertAihWritable } = require('./guards');
 
 const AIH_ID_REGEX = /^[0-9]{1,11}$/;
 const VALID_STATUSES = Object.values(AIH_STATUS);
@@ -26,7 +29,7 @@ const possibleDuplicate = (aih, dupSet) =>
 
 function toListItem(aih, dupSet) {
   return {
-    id: aih.id, // número da AIH
+    id: aih.id,
     patient: { id: aih.patientId, name: aih.patientName },
     procedure: aih.procedure,
     procedureCode: aih.procedureCode,
@@ -40,20 +43,18 @@ function toListItem(aih, dupSet) {
   };
 }
 
-/** createdFrom/createdTo aceitam YYYY-MM-DD (dia inteiro, UTC) ou data e hora ISO. */
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const startBound = (v) => (v && DATE_ONLY.test(v) ? `${v}T00:00:00.000Z` : v);
 const endBound = (v) => (v && DATE_ONLY.test(v) ? `${v}T23:59:59.999Z` : v);
 
-/** Procedimento vem do corpo ou, se omitido, da lista SIGTAP (ex.: 04.07.03.002-6). */
-function resolveProcedure(body) {
-  const known = findProcedureByCode(body.procedureCode);
-  const procedure = body.procedure || known?.name;
-  const procedureCode = known ? known.code : normalizeProcedureCode(body.procedureCode);
+async function resolveProcedure(body) {
+  const procedureCode = normalizeProcedureCode(body.procedureCode);
+  const known = procedureCode.length <= 14 ? await procedureRepository.findByCode(procedureCode) : null;
+  const procedure = body.procedure || known?.procedure;
 
   const details = [];
   if (!procedure) {
-    details.push({ in: 'body', path: 'procedure', message: 'Informe o procedimento (código fora da lista SIGTAP)' });
+    details.push({ in: 'body', path: 'procedure', message: 'Informe o procedimento (código ainda não cadastrado)' });
   }
   if (!procedureCode || procedureCode.length > 14) {
     details.push({ in: 'body', path: 'procedureCode', message: 'Código SIGTAP inválido (máx. 14 caracteres)' });
@@ -96,10 +97,15 @@ function assertCreateBody(body) {
 /* ------------------------------ queries ------------------------------ */
 
 async function list(query) {
-  const { page, pageSize, sort, createdFrom, createdTo, ...rest } = query;
-  const filters = { ...rest, createdFrom: startBound(createdFrom), createdTo: endBound(createdTo) };
+  const { page, pageSize, sort, createdFrom, createdTo, requestedFrom, requestedTo, ...rest } = query;
+  const filters = {
+    ...rest,
+    createdFrom: startBound(createdFrom),
+    createdTo: endBound(createdTo),
+    requestedFrom: startBound(requestedFrom),
+    requestedTo: endBound(requestedTo),
+  };
 
-  // findAll faz JOIN com patients para trazer patientName
   const { items, total } = await aihRepository.findAll({ filters, sort, page, pageSize });
   const dupSet = await loadDuplicateSet();
 
@@ -114,7 +120,7 @@ async function listByPatient(patientId) {
   return { data, meta: { total: data.length } };
 }
 
-async function getById(id) {
+async function getById(id, user) {
   const aih = await aihRepository.findById(id);
   if (!aih) throw new NotFoundError('AIH', id);
   const patient = await getPatientOrFail(aih.patientId);
@@ -136,15 +142,15 @@ async function getById(id) {
       updatedAt: aih.updatedAt,
       possibleDuplicate: possibleDuplicate(aih, dupSet),
       readOnly: isUrgencia(aih),
-      // próximos status que o usuário pode pedir em PATCH /aihs/:id/status (urgência: nenhum)
-      allowedNextStatuses: isUrgencia(aih) ? [] : [...(MANUAL_STATUS_TRANSITIONS[aih.status] ?? [])],
+      allowedNextStatuses: allowedStatusTransitions(aih, user),
+      canRevert: canRevertAih(aih, user),
     },
   };
 }
 
 /* ------------------------------ commands ------------------------------ */
 
-async function create(body) {
+async function create(body, user) {
   assertCreateBody(body);
   await getPatientOrFail(body.patientId);
 
@@ -152,12 +158,11 @@ async function create(body) {
     throw new ConflictError('AIH_JA_EXISTE', `Já existe uma AIH com o número ${body.id}`, { aihId: body.id });
   }
 
-  const { procedure, procedureCode } = resolveProcedure(body);
+  const { procedure, procedureCode } = await resolveProcedure(body);
   const requestedAt = parseRequestedAt(body.requestedAt);
 
   let aih;
   try {
-    // created_at e updated_at ficam por conta do DEFAULT now() do banco (regra 6)
     aih = await aihRepository.create({
       id: body.id,
       patientId: body.patientId,
@@ -167,15 +172,13 @@ async function create(body) {
       doctor: body.doctor,
       requestedAt,
       origin: body.origin,
-      // Regra 1: urgência nasce resolvida e somente leitura.
-      // Regra 5 (aihs_urgencia_chk): "Resolvida (urgência)" <=> origem Urgência.
       status: body.origin === ORIGIN.URGENCIA ? AIH_STATUS.RESOLVIDA_URGENCIA : AIH_STATUS.NOVO_SEM_TRATATIVA,
-    });
+    }, user);
   } catch (err) {
-    if (err.code === '23505') { // corrida na PK
+    if (err.code === '23505') {
       throw new ConflictError('AIH_JA_EXISTE', `Já existe uma AIH com o número ${body.id}`, { aihId: body.id });
     }
-    if (err.code === '23503') { // FK patient_id
+    if (err.code === '23503') {
       throw new ValidationError('Dados de entrada inválidos', [
         { in: 'body', path: 'patientId', message: 'Paciente não encontrado' },
       ]);
@@ -183,7 +186,6 @@ async function create(body) {
     throw err;
   }
 
-  // Regra 2: já existe AIH aberta do mesmo paciente e procedimento? Cria mesmo assim e avisa.
   let flagged = false;
   if (isOpenOutpatient(aih)) {
     const sameProcedure = await aihRepository.findOpenByPatientAndProcedure(
@@ -194,7 +196,7 @@ async function create(body) {
   return { data: aih, meta: { possibleDuplicate: flagged } };
 }
 
-async function updateStatus(id, status) {
+async function updateStatus(id, status, user, { surgeryDate, surgicalNotice } = {}) {
   if (!VALID_STATUSES.includes(status)) {
     throw new ValidationError('Dados de entrada inválidos', [
       { in: 'body', path: 'status', message: `Status deve ser um de: ${VALID_STATUSES.join(', ')}` },
@@ -204,7 +206,7 @@ async function updateStatus(id, status) {
   const aih = await aihRepository.findById(id);
   if (!aih) throw new NotFoundError('AIH', id);
 
-  assertAihWritable(aih); // regra 1
+  assertAihWritable(aih);
 
   if (aih.status === AIH_STATUS.DUPLICADA) {
     throw new ConflictError('AIH_DUPLICADA_IRREVERSIVEL', 'AIH marcada como duplicada não pode mudar de status', { aihId: id });
@@ -215,14 +217,12 @@ async function updateStatus(id, status) {
     ], 'USE_DUPLICATE_ENDPOINT');
   }
   if (status === AIH_STATUS.RESOLVIDA_URGENCIA) {
-    // regra 5: aqui a AIH sempre é ambulatorial, pois urgência é barrada em assertAihWritable
     throw new ValidationError('"Resolvida (urgência)" só é válido para AIHs de origem Urgência', [
       { in: 'body', path: 'status', message: 'Status inválido para AIH ambulatorial' },
     ], 'STATUS_INVALIDO_PARA_ORIGEM');
   }
 
-  // Regra 9: só as transições manuais do fluxo; as demais (PIT STOP, NIR, Pronto para envio) são automáticas.
-  const allowed = MANUAL_STATUS_TRANSITIONS[aih.status] ?? [];
+  const allowed = allowedStatusTransitions(aih, user);
   if (!allowed.includes(status)) {
     throw new ConflictError(
       'TRANSICAO_STATUS_INVALIDA',
@@ -231,15 +231,101 @@ async function updateStatus(id, status) {
     );
   }
 
-  const updated = await aihRepository.updateStatus(id, status);
+  const isAuditCompletion =
+    aih.status === AIH_STATUS.NOVO_SEM_TRATATIVA && status === AIH_STATUS.CIRURGIA_EXECUTADA;
+
+  if (!isAuditCompletion && (surgeryDate !== undefined || surgicalNotice !== undefined)) {
+    throw new ValidationError(
+      'Data da cirurgia e aviso cirúrgico só podem ser informados na baixa de auditoria ("Novo sem tratativa" -> "Cirurgia executada")',
+      [
+        ...(surgeryDate !== undefined ? [{ in: 'body', path: 'surgeryDate', message: 'Permitido apenas na baixa de auditoria' }] : []),
+        ...(surgicalNotice !== undefined ? [{ in: 'body', path: 'surgicalNotice', message: 'Permitido apenas na baixa de auditoria' }] : []),
+      ],
+    );
+  }
+
+  if (isAuditCompletion) {
+    if (!surgeryDate) {
+      throw new ValidationError(
+        `Informe surgeryDate para alterar de "${AIH_STATUS.NOVO_SEM_TRATATIVA}" para "${AIH_STATUS.CIRURGIA_EXECUTADA}"`,
+        [{ in: 'body', path: 'surgeryDate', message: 'Data da cirurgia obrigatória para este fluxo' }],
+        'DATA_CIRURGIA_OBRIGATORIA',
+      );
+    }
+    const updated = await aihRepository.completeByAudit(
+      id,
+      status,
+      { scheduledDate: surgeryDate, surgicalNotice: surgicalNotice ?? null },
+      user,
+    );
+    return { data: updated };
+  }
+
+  const updated = await aihRepository.updateStatus(id, status, user);
   return { data: updated };
 }
 
-async function markDuplicate(id) {
+function revertBlockedError(aihId, blocked) {
+  switch (blocked.code) {
+    case 'SEM_AIH':
+      return new NotFoundError('AIH', aihId);
+    case 'STATUS_NAO_REVERSIVEL':
+      return new ConflictError(
+        'STATUS_NAO_REVERSIVEL',
+        `A AIH ${aihId} está em "${blocked.status}". Só é possível reverter AIHs em: ${REVERTIBLE_AIH_STATUSES.join(', ')}.`,
+        { aihId, status: blocked.status, allowed: [...REVERTIBLE_AIH_STATUSES] },
+      );
+    case 'CANCELADA_NO_MV':
+      return new ConflictError(
+        'AIH_CANCELADA_NO_MV',
+        `A AIH ${aihId} foi cancelada no MV (Oracle). Reabra no MV antes de reverter no NIR.`,
+        { aihId },
+      );
+    case 'SEM_STATUS_ANTERIOR':
+      return new ConflictError(
+        'SEM_STATUS_ANTERIOR',
+        `A AIH ${aihId} não possui um status anterior no histórico para reverter.`,
+        { aihId },
+      );
+    default:
+      throw new Error(`Motivo de bloqueio desconhecido: ${blocked.code}`);
+  }
+}
+
+/**
+ * Reverte uma AIH encerrada ("Cirurgia executada", "Cirurgia cancelada" ou "AIH cancelada") para o
+ * `previousStatus` registrado no histórico de status. Exclusivo da permissão `aihs.revert` (AUDITOR_MASTER, ACESSO_TOTAL, TI).
+ */
+async function revert(id, { reason }, user) {
+  assertAihWritable(await getAihOrFail(id));
+
+  const result = await aihRepository.revertStatus(
+    id,
+    { reason, allowedFromStatuses: REVERTIBLE_AIH_STATUSES },
+    user,
+  );
+  if (result.blocked) throw revertBlockedError(id, result.blocked);
+
+  return {
+    data: result.aih,
+    meta: {
+      aihStatusAlterado: result.transition,
+      revert: result.revert,
+    },
+  };
+}
+
+async function listReverts(id) {
+  await getAihOrFail(id);
+  const data = await aihRepository.findReverts(id);
+  return { data, meta: { total: data.length } };
+}
+
+async function markDuplicate(id, user) {
   const aih = await aihRepository.findById(id);
   if (!aih) throw new NotFoundError('AIH', id);
 
-  assertAihWritable(aih); // regra 1
+  assertAihWritable(aih);
 
   if (aih.status === AIH_STATUS.DUPLICADA) {
     throw new ConflictError('AIH_JA_DUPLICADA', 'A AIH já está marcada como duplicada', { aihId: id });
@@ -251,26 +337,11 @@ async function markDuplicate(id) {
     throw new ConflictError('AIH_FINALIZADA_NAO_DUPLICAVEL', 'AIH com cirurgia executada ou cancelada não pode ser marcada como duplicada', { aihId: id });
   }
 
-  const updated = await aihRepository.updateStatus(id, AIH_STATUS.DUPLICADA); // irreversível
+  const updated = await aihRepository.updateStatus(id, AIH_STATUS.DUPLICADA, user);
   return { data: updated };
 }
 
-/**
- * Regra 3 (nos dois sentidos). Exames e consultas pertencem à AIH, então a regra olha só a AIH informada.
- *
- *  - Promove: AIH ambulatorial "Em tratativa pelo NIR" com pelo menos um item (exame ou consulta) e todos
- *    concluídos (nenhum pendente nem em acompanhamento) vira "Pronto para envio". AIH sem nenhum item NÃO é promovida: o pit stop confirma os documentos
- *    (checklist) e a AIH entra em tratativa vazia; é o NIR quem lança os itens. "Vazia" não significa "pronta".
- *  - Rebaixa: AIH ambulatorial "Pronto para envio" que passa a ter item não concluído (alguém lançou outro exame/consulta
- *    pendente, ou reabriu um item) volta para "Em tratativa pelo NIR". Só mexe em "Pronto para envio": uma AIH já
- *    "Enviado aguardando regulação" (ou adiante) não é rebaixada.
- *
- * `promote: false` desliga só a promoção (usado na criação: lançar um item concluído numa AIH em tratativa vazia
- * não deve promovê-la; o NIR ainda pode estar lançando os demais).
- *
- * Retorna a transição feita ({ aihId, from, to }) ou null.
- */
-async function reconcileReadiness(aihId, { promote = true } = {}) {
+async function reconcileReadiness(aihId, { promote = true, user } = {}) {
   const aih = await aihRepository.findById(aihId);
   if (!aih || aih.origin !== ORIGIN.AMBULATORIAL) return null;
   const { EM_TRATATIVA_NIR, PRONTO_ENVIO } = AIH_STATUS;
@@ -284,7 +355,7 @@ async function reconcileReadiness(aihId, { promote = true } = {}) {
 
   if (aih.status === PRONTO_ENVIO) {
     if (!hasPending) return null;
-    await aihRepository.updateStatus(aihId, EM_TRATATIVA_NIR);
+    await aihRepository.updateStatus(aihId, EM_TRATATIVA_NIR, user);
     return { aihId, from: PRONTO_ENVIO, to: EM_TRATATIVA_NIR };
   }
 
@@ -293,13 +364,12 @@ async function reconcileReadiness(aihId, { promote = true } = {}) {
     examRepository.count(aihId),
     consultationRepository.count(aihId),
   ]);
-  if (totalExams + totalConsultations === 0) return null; // vazia: o NIR ainda vai lançar os itens
+  if (totalExams + totalConsultations === 0) return null;
 
-  await aihRepository.updateStatus(aihId, PRONTO_ENVIO);
+  await aihRepository.updateStatus(aihId, PRONTO_ENVIO, user);
   return { aihId, from: EM_TRATATIVA_NIR, to: PRONTO_ENVIO };
 }
 
-/** meta devolvida por exames/consultas: `aihStatusAlterado` (qualquer sentido) e `aihsPromovidas` (só promoções). */
 function readinessMeta(transition) {
   return {
     aihStatusAlterado: transition,
@@ -307,15 +377,7 @@ function readinessMeta(transition) {
   };
 }
 
-/**
- * Chamado pelo checklist (pit stop). AIH ambulatorial:
- *  - "Novo sem tratativa" + ao menos um item marcado -> "Em tratativa pelo PIT STOP";
- *  - "Em tratativa pelo PIT STOP" + os quatro itens marcados -> "Em tratativa pelo NIR"
- *    (se o primeiro PUT já vier com os quatro marcados, passa pelas duas etapas e a transição devolvida é Novo -> NIR).
- * Só avança, nunca rebaixa nem mexe em AIH que já está mais adiante, duplicada ou cancelada.
- * Retorna a transição feita ({ aihId, from, to }) ou null.
- */
-async function advanceByChecklist(aihId, { anyOk, allOk }) {
+async function advanceByChecklist(aihId, { anyOk, allOk }, user) {
   const aih = await aihRepository.findById(aihId);
   if (!aih || aih.origin !== ORIGIN.AMBULATORIAL) return null;
 
@@ -324,10 +386,18 @@ async function advanceByChecklist(aihId, { anyOk, allOk }) {
   if (current === AIH_STATUS.EM_TRATATIVA_PIT_STOP && allOk) current = AIH_STATUS.EM_TRATATIVA_NIR;
   if (current === aih.status) return null;
 
-  await aihRepository.updateStatus(aihId, current);
+  await aihRepository.updateStatus(aihId, current, user);
   return { aihId, from: aih.status, to: current };
 }
 
+async function getStatusHistory(aihId) {
+  const aih = await getAihOrFail(aihId);
+  const entries = await aihRepository.findStatusHistory(aihId);
+  const { periods, totalsByStatus } = buildStatusPeriods(entries);
+  return { data: { aihId, currentStatus: aih.status, periods, totalsByStatus } };
+}
+
 module.exports = {
-  list, listByPatient, getById, create, updateStatus, markDuplicate, reconcileReadiness, readinessMeta, advanceByChecklist,
+  list, listByPatient, getById, create, updateStatus, revert, listReverts, markDuplicate,
+  reconcileReadiness, readinessMeta, advanceByChecklist, getStatusHistory,
 };

@@ -24,6 +24,7 @@ async function getConnectionOracle() {
   return connection;
 }
 
+// Select original (CTEs direto nas tabelas do MV). Substituído pela view; mantido só como referência.
 const sql = `
 WITH PRESTADOR_ESP AS (
     -- Prestador e sua especialidade principal
@@ -257,178 +258,57 @@ ORDER BY DATA_AIH
 `
 
 
-const sql_v1 = `
-WITH PRESTADOR_ESP AS (
-    -- Prestador e sua especialidade principal
-    SELECT
-        PR.CD_PRESTADOR,
-        PR.NM_PRESTADOR NOME,
-        ESPC.CD_ESPECIALID,
-        ESPC.DS_ESPECIALID ESPECIALIDADE,
-        EM.SN_ESPECIAL_PRINCIPAL
-    FROM DBAMV.PRESTADOR PR
-    INNER JOIN (
-        SELECT
-            CD_PRESTADOR,
-            CD_ESPECIALID,
-            SN_ESPECIAL_PRINCIPAL,
-            ROW_NUMBER() OVER (
-                PARTITION BY CD_PRESTADOR
-                ORDER BY CASE
-                    WHEN SN_ESPECIAL_PRINCIPAL = 'S' THEN 0
-                    ELSE 1
-                END
-            ) AS RN
-        FROM DBAMV.ESP_MED
-    ) EM
-        ON PR.CD_PRESTADOR = EM.CD_PRESTADOR
-        AND EM.RN = 1
-    INNER JOIN DBAMV.ESPECIALID ESPC
-        ON EM.CD_ESPECIALID = ESPC.CD_ESPECIALID
-),
+/**
+ * View do MV que já consolida AIH + paciente + procedimento. A view NÃO recebe parâmetro de data,
+ * então o período é filtrado aqui, no WHERE, com bind variables (o Oracle aplica o filtro antes de
+ * devolver as linhas; nada de trazer tudo e filtrar em JS).
+ *   :data_inicio / :data_fim -> 'YYYY-MM-DD', ambos inclusivos (fim + 1 dia, exclusivo).
+ * Se DATA_AIH na view for VARCHAR2 (e não DATE), troque as duas comparações por
+ *   TO_DATE(DATA_AIH, 'DD/MM/YYYY HH24:MI:SS')
+ */
+// const sql = `
+// SELECT
+//     AIH,
+//     DATA_AIH,
+//     VERSAO,
+//     COD_PROCEDIMENTO,
+//     PROCEDIMENTO,
+//     SOLICITANTE,
+//     ESPEC_PRINCIPAL_SOLICITANTE,
+//     STATUS_AIH,
+//     NOME_PACIENTE,
+//     DATA_NASCIMENTO,
+//     NOME_MAE,
+//     CPF,
+//     PRONTUARIO,
+//     ATEND_AIH,
+//     MUNICIPIO_RESIDENCIA
+// FROM DBAMV.VW_AIH_NIR_PROCEDIMENTOS
+// WHERE DATA_AIH >= TO_DATE(:data_inicio, 'YYYY-MM-DD')
+//   AND DATA_AIH <  TO_DATE(:data_fim, 'YYYY-MM-DD') + 1
+// ORDER BY DATA_AIH
+// `
 
-LISTA_AIH AS (
-    -- Documentos Clínicos AIH
-    SELECT
-        DOCUMENTO.DH_CRIACAO DATA_AIH,
-        DOCUMENTO.CD_DOCUMENTO_CLINICO AIH,
-
-        DECODE(
-            A.TP_ATENDIMENTO,
-            'I', 'INTERNAÇÃO',
-            'U', 'URGENCIA',
-            'A', 'AMBULATORIO'
-        ) ORIGEM_AIH,
-
-        A.CD_ATENDIMENTO ATENDIMENTO,
-        A.CD_PACIENTE PRONTUARIO,
-
-        PT.NOME NOME_PRESTADOR,
-        PT.ESPECIALIDADE ESPECIALIDADE_PRESTADOR,
--- Código do procedimento
-TRIM(
-    REGEXP_SUBSTR(
-        DBMS_LOB.SUBSTR(ERC.LO_CONTEUDO, 4000, 1),
-        '\|\|[[:space:]]*([0-9]+)',
-        1,
-        1,
-        NULL,
-        1
-    )
-) AS COD_PROCEDIMENTO,
-
--- Descrição do procedimento
-TRIM(
-    REGEXP_REPLACE(
-        DBMS_LOB.SUBSTR(ERC.LO_CONTEUDO, 4000, 1),
-        '^.*?\|\|[[:space:]]*[0-9]+[[:space:]]*',
-        '',
-        1,
-        1,
-        'n'
-    )
-) AS PROCEDIMENTO,
-        
-
-        DOCUMENTO.TP_STATUS STATUS
-
-    FROM ATENDIME A
-
-    INNER JOIN DBAMV.PW_DOCUMENTO_CLINICO DOCUMENTO
-        ON A.CD_PACIENTE = DOCUMENTO.CD_PACIENTE
-        AND A.CD_ATENDIMENTO = DOCUMENTO.CD_ATENDIMENTO
-
-    INNER JOIN PW_EDITOR_CLINICO EDC
-        ON DOCUMENTO.CD_DOCUMENTO_CLINICO = EDC.CD_DOCUMENTO_CLINICO
-
-    INNER JOIN EDITOR.EDITOR_REGISTRO_CAMPO ERC
-        ON ERC.CD_REGISTRO = EDC.CD_EDITOR_REGISTRO
-
-    INNER JOIN EDITOR.EDITOR_CAMPO EC
-        ON EC.CD_CAMPO = ERC.CD_CAMPO
-
-    INNER JOIN PRESTADOR_ESP PT
-        ON DOCUMENTO.CD_PRESTADOR = PT.CD_PRESTADOR
-
-    WHERE 1 = 1
-
-        -- Apenas documentos AIH
-        AND DOCUMENTO.CD_OBJETO = 574
-
-        -- Campo específico do procedimento
-        AND EC.CD_CAMPO IN (
-            SELECT CD_CAMPO
-            FROM EDITOR.EDITOR_CAMPO
-            WHERE DS_IDENTIFICADOR = 'COD_PROCEDIMENTO_164'
-        )
-
-        AND DOCUMENTO.CD_PACIENTE IS NOT NULL
-        AND DOCUMENTO.CD_ATENDIMENTO IS NOT NULL
-
-        -- Período de criação da AIH
-        AND TRUNC(DOCUMENTO.DH_CRIACAO) BETWEEN
-            TO_DATE('27/11/2026', 'DD/MM/YYYY')
-            AND TO_DATE('31/12/2026', 'DD/MM/YYYY')
-
-        -- Status dos documentos
-        AND DOCUMENTO.TP_STATUS IN (
-            'CANCELADO',
-            'ASSINADO',
-            'ABERTO',
-            'FECHADO'
-        )
-
-        -- Tipo de atendimento
-        AND A.TP_ATENDIMENTO IN ('I')
-
-        -- Empresas
-        AND A.CD_MULTI_EMPRESA IN (1, 2)
-),
-
-BASE AS (
-    SELECT
-        -- DADOS AIH
-        LA.AIH,
-        TRUNC(LA.DATA_AIH) DATA_AIH,
-        LA.COD_PROCEDIMENTO,
-        LA.PROCEDIMENTO,
-        LA.NOME_PRESTADOR SOLICITANTE,
-        LA.ESPECIALIDADE_PRESTADOR ESPEC_PRINCIPAL_SOLICITANTE,
-        LA.STATUS STATUS_AIH,
-
-        -- DADOS DO PACIENTE
-        NVL(
-            PC.NM_SOCIAL_PACIENTE,
-            PC.NM_PACIENTE
-        ) NOME_PACIENTE,
-
-        TRUNC(PC.DT_NASCIMENTO) DATA_NASCIMENTO,
-        PC.NM_MAE NOME_MAE,
-        PC.NR_CPF CPF,
-        LA.PRONTUARIO,
-        LA.ATENDIMENTO ATEND_AIH,
-        CID.NM_CIDADE MUNICIPIO_RESIDENCIA
-
-    FROM LISTA_AIH LA
-
-    INNER JOIN PACIENTE PC
-        ON PC.CD_PACIENTE = LA.PRONTUARIO
-
-    LEFT JOIN DBAMV.CIDADE CID
-        ON CID.CD_CIDADE = PC.CD_CIDADE
-)
-
+/*
+ * ===== DESCOMENTAR QUANDO O DBA ALTERAR A VIEW =====
+ * Pendente no DBA: incluir em DBAMV.VW_AIH_NIR_PROCEDIMENTOS as colunas ORIGEM_AIH, CD_UNIDADE e
+ * UNIDADE_HOSPITALAR (pedido completo em docs/dba/vw_aih_nir_procedimentos.sql).
+ * Quando a view tiver as colunas: troque o conteúdo de `sql` acima por este select (ou renomeie).
+ * O aihSync.service.js já lê essas colunas; sem elas toda AIH entra como "Ambulatorial" e sem unidade.
+ *
+const sqlComOrigem = `
 SELECT
-    -- DADOS AIH
     AIH,
     DATA_AIH,
+    VERSAO,
     COD_PROCEDIMENTO,
     PROCEDIMENTO,
     SOLICITANTE,
     ESPEC_PRINCIPAL_SOLICITANTE,
     STATUS_AIH,
-
-    -- DADOS DO PACIENTE
+    ORIGEM_AIH,
+    CD_UNIDADE,
+    UNIDADE_HOSPITALAR,
     NOME_PACIENTE,
     DATA_NASCIMENTO,
     NOME_MAE,
@@ -436,14 +316,16 @@ SELECT
     PRONTUARIO,
     ATEND_AIH,
     MUNICIPIO_RESIDENCIA
-
-FROM BASE
-
+FROM DBAMV.VW_AIH_NIR_PROCEDIMENTOS
+WHERE DATA_AIH >= TO_DATE(:data_inicio, 'YYYY-MM-DD')
+  AND DATA_AIH <  TO_DATE(:data_fim, 'YYYY-MM-DD') + 1
 ORDER BY DATA_AIH
 `
+ */
+
 /**
- * Executa o select de AIHs no Oracle (MV). from/to: 'YYYY-MM-DD', inclusivos.
- * Linhas no formato do select: AIH, DATA_AIH, COD_PROCEDIMENTO, PROCEDIMENTO, ...
+ * Consulta a view DBAMV.VW_AIH_NIR_PROCEDIMENTOS filtrando o período pedido. from/to: 'YYYY-MM-DD', inclusivos.
+ * Linhas no formato da view: AIH, DATA_AIH, VERSAO, COD_PROCEDIMENTO, PROCEDIMENTO, ...
  */
 async function fetchAihsFromOracle({ from, to }) {
   const connection = await getConnectionOracle();
@@ -455,4 +337,26 @@ async function fetchAihsFromOracle({ from, to }) {
   }
 }
 
-module.exports = { oracledb, getConnectionOracle, fetchAihsFromOracle, sql, toYmd };
+/**
+ * Itens de agendamento ativos do MV. O select não filtra o tipo: o service guarda só I (imagem) e A (ambulatório)
+ * e conta o resto em `skipped`.
+ */
+const sqlSchedulingItems = `
+SELECT CD_ITEM_AGENDAMENTO, DS_ITEM_AGENDAMENTO, TP_ITEM, SN_ATIVO
+  FROM ITEM_AGENDAMENTO
+ WHERE SN_ATIVO = 'S'
+`;
+
+async function fetchSchedulingItemsFromOracle() {
+  const connection = await getConnectionOracle();
+  try {
+    const result = await connection.execute(sqlSchedulingItems);
+    return result.rows;
+  } finally {
+    await connection.close().catch(() => {});
+  }
+}
+
+module.exports = {
+  oracledb, getConnectionOracle, fetchAihsFromOracle, sql, toYmd, fetchSchedulingItemsFromOracle, sqlSchedulingItems,
+};

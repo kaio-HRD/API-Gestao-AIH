@@ -1,4 +1,4 @@
-const { getPool } = require('./pool');
+const { getPool, queryAsActor } = require('./pool');
 const { iso } = require('./helpers');
 
 const COLS = `id, aih_id, name, category, status, scheduled_at, notes`;
@@ -62,8 +62,9 @@ module.exports = {
     return rows;
   },
 
-  async create(data) {
-    const { rows } = await getPool().query(
+  // `actor` = usuário logado: o trigger trg_exams_status_history grava o responsável no histórico de status.
+  async create(data, actor) {
+    const { rows } = await queryAsActor(actor,
       `INSERT INTO exams (aih_id, name, category, status, scheduled_at, notes)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING ${COLS}`,
@@ -72,7 +73,7 @@ module.exports = {
     return mapRow(rows[0]);
   },
 
-  async update(id, patch) {
+  async update(id, patch, actor) {
     const sets = [];
     const params = [id];
     for (const [key, column] of Object.entries(UPDATABLE)) {
@@ -81,15 +82,34 @@ module.exports = {
       sets.push(`${column} = $${params.length}`);
     }
     if (!sets.length) return this.findById(id);
-    const { rows } = await getPool().query(
+    const { rows } = await queryAsActor(actor,
       `UPDATE exams SET ${sets.join(', ')} WHERE id = $1 RETURNING ${COLS}`, // updated_at: trigger
       params,
     );
     return mapRow(rows[0]) || null;
   },
 
-  async remove(id) {
-    const { rowCount } = await getPool().query('DELETE FROM exams WHERE id = $1', [id]);
+  // O trigger grava no histórico a linha 'Removido' (com `actor`); o histórico não é apagado junto com o exame.
+  async remove(id, actor) {
+    const { rowCount } = await queryAsActor(actor, 'DELETE FROM exams WHERE id = $1', [id]);
     return rowCount > 0;
+  },
+
+  /** Histórico de status do exame, do mais antigo para o mais novo (inclui a linha 'Removido', se o exame foi apagado). */
+  async findStatusHistory(examId) {
+    const { rows } = await getPool().query(
+      `SELECT id, exam_id, aih_id, previous_status, status, changed_at, changed_by_id, changed_by_name
+         FROM exam_status_history WHERE exam_id = $1 ORDER BY changed_at, id`,
+      [examId],
+    );
+    return rows.map((r) => ({
+      id: Number(r.id), // bigserial volta como string
+      examId: r.exam_id,
+      aihId: r.aih_id,
+      previousStatus: r.previous_status,
+      status: r.status,
+      changedAt: iso(r.changed_at),
+      changedBy: r.changed_by_id || r.changed_by_name ? { id: r.changed_by_id, name: r.changed_by_name } : null,
+    }));
   },
 };

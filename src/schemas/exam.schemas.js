@@ -17,7 +17,7 @@ module.exports = {
     body: z
       .object({
         name: z.string().trim().min(1).max(200),
-        category: z.enum(EXAM_CATEGORY_VALUES).default(EXAM_CATEGORY.NAO_CLASSIFICADO),
+        category: z.enum(EXAM_CATEGORY_VALUES).default(EXAM_CATEGORY.OUTROS),
         status: z.enum(EXAM_STATUS_VALUES).default(EXAM_STATUS.PENDENTE),
         scheduledAt: dateTime.optional(),
         notes: optionalText().optional(),

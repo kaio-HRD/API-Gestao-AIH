@@ -1,5 +1,5 @@
 const env = require('../config/env');
-const { AIH_STATUS, ORIGIN } = require('../constants');
+const { AIH_STATUS, ORIGIN, UNKNOWN_PROCEDURE_NAME } = require('../constants');
 const { AppError } = require('../utils/AppError');
 const { onlyDigits } = require('../utils/text');
 const { normalizeProcedureCode } = require('../utils/sigtap');
@@ -36,6 +36,10 @@ function mapRow(row) {
   const id = String(row.AIH ?? '');
   if (!/^\d{1,11}$/.test(id)) return { skip: `AIH inválida: ${row.AIH}` };
 
+  // AIH ainda ABERTA no MV é rascunho do médico: só entra no NIR depois de fechada/assinada (ou cancelada).
+  // Não é erro: é contada à parte (skippedOpen) e entra no sync seguinte ao fechamento, se ainda estiver na janela.
+  if (normKey(row.STATUS_AIH) === 'ABERTO') return { skip: `AIH ${id} ainda aberta`, open: true };
+
   const prontuario = String(row.PRONTUARIO ?? '').trim();
   if (!prontuario) return { skip: `AIH ${id} sem prontuário` };
 
@@ -69,7 +73,7 @@ function mapRow(row) {
     },
     aih: {
       id,
-      procedure: cut(row.PROCEDIMENTO, MAX.procedure) ?? 'Não informado',
+      procedure: cut(row.PROCEDIMENTO, MAX.procedure) ?? UNKNOWN_PROCEDURE_NAME,
       procedureCode,
       specialty: cut(row.ESPEC_PRINCIPAL_SOLICITANTE, MAX.specialty) ?? 'Não informado',
       doctor: cut(row.SOLICITANTE, MAX.doctor) ?? 'Não informado',
@@ -90,8 +94,35 @@ function defaultRange() {
   return { from: toYmd(from), to: toYmd(to) };
 }
 
-/** Oracle (MV) -> tabelas patients/aihs do Postgres. Idempotente: pode rodar quantas vezes quiser. */
-async function sync({ from, to } = {}) {
+/**
+ * Registro de cada execução em aih_sync_runs (alimenta /aihs/sync/status e /aihs/sync/history).
+ * Falha ao registrar NUNCA derruba o sync: só vai para o log.
+ */
+const runs = () => require('../repositories/postgres/aihSyncRun.repository');
+async function safeRun(label, fn) {
+  try { return await fn(); } catch (err) { console.error(`[sync AIH] histórico (${label}) falhou:`, err.message); return null; }
+}
+
+let lastPurgeDay = '';
+async function purgeOldRuns() {
+  const today = toYmd(new Date());
+  if (today === lastPurgeDay) return;
+  lastPurgeDay = today;
+  await safeRun('limpeza', () => runs().purge(env.AIH_SYNC_MONITOR.retentionDays));
+}
+
+/** Ao subir a API: execuções que ficaram "executando" por queda do servidor viram erro. */
+async function recoverInterruptedRuns() {
+  if (env.REPOSITORY !== 'postgres') return 0;
+  return (await safeRun('recuperação', () => runs().closeInterrupted())) ?? 0;
+}
+
+/**
+ * Oracle (MV) -> tabelas patients/aihs do Postgres. Idempotente: pode rodar quantas vezes quiser.
+ * @param {{from?: string, to?: string}} [params]
+ * @param {{source?: 'manual'|'agendado'|'intervalo', job?: string, actor?: {name?: string}}} [ctx]  só para o histórico
+ */
+async function sync({ from, to } = {}, ctx = {}) {
   if (env.REPOSITORY !== 'postgres') {
     throw new AppError(409, 'SYNC_REQUER_POSTGRES', 'A sincronização exige REPOSITORY=postgres');
   }
@@ -103,14 +134,19 @@ async function sync({ from, to } = {}) {
   }
 
   running = true;
+  const runId = await safeRun('início', () => runs().start({
+    source: ctx.source || 'manual', job: ctx.job, from: range.from, to: range.to, triggeredBy: ctx.actor?.name,
+  }));
   try {
     const rows = await fetchRows(range);
 
     const records = [];
     const skipped = [];
+    let skippedOpen = 0;
     const seen = new Set();
     for (const row of rows) {
       const m = mapRow(row);
+      if (m.open) { skippedOpen += 1; continue; }
       if (m.skip) { skipped.push(m.skip); continue; }
       if (seen.has(m.aih.id)) continue; // o join com os campos do editor pode repetir a AIH
       seen.add(m.aih.id);
@@ -121,13 +157,20 @@ async function sync({ from, to } = {}) {
     const { upsertBatch } = require('../repositories/postgres/aihSync.repository');
     const { inserted, updated } = await upsertBatch(records);
 
+    const data = { ...range, fetched: rows.length, inserted, updated, skipped: skipped.length, skippedOpen };
+    if (runId) await safeRun('fim', () => runs().finish(runId, data));
+    await purgeOldRuns();
+
     return {
-      data: { ...range, fetched: rows.length, inserted, updated, skipped: skipped.length },
+      data,
       meta: skipped.length ? { skippedReasons: skipped.slice(0, 50) } : undefined,
     };
+  } catch (err) {
+    if (runId) await safeRun('erro', () => runs().fail(runId, err.message));
+    throw err;
   } finally {
     running = false;
   }
 }
 
-module.exports = { sync, mapRow };
+module.exports = { sync, mapRow, recoverInterruptedRuns };

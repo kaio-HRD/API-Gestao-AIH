@@ -23,7 +23,7 @@ function groupBy(items, statusMap) {
 
 const counts = (grouped) => Object.fromEntries(Object.entries(grouped).map(([k, v]) => [k, v.length]));
 
-/** Exames e consultas por situação (pendentes, em acompanhamento, concluídos) de todas as AIHs do paciente; cada item traz o aihId. */
+/** Exames e consultas por situação (pendentes, agendados, concluídos) de todas as AIHs do paciente; cada item traz o aihId. */
 async function summary(id) {
   await getPatientOrFail(id);
   const aihIds = (await aihRepository.findByPatient(id)).map((a) => a.id);
@@ -33,12 +33,12 @@ async function summary(id) {
 
   const examGroups = groupBy(exams, {
     pendentes: EXAM_STATUS.PENDENTE,
-    emAcompanhamento: EXAM_STATUS.EM_ACOMPANHAMENTO,
+    agendados: EXAM_STATUS.AGENDADO,
     concluidos: EXAM_STATUS.CONCLUIDO,
   });
   const consultationGroups = groupBy(consultations, {
     pendentes: CONSULTATION_STATUS.PENDENTE,
-    emAcompanhamento: CONSULTATION_STATUS.EM_ACOMPANHAMENTO,
+    agendados: CONSULTATION_STATUS.AGENDADO,
     concluidas: CONSULTATION_STATUS.CONCLUIDA,
   });
 

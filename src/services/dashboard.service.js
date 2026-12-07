@@ -1,6 +1,6 @@
-const { aihRepository, examRepository } = require('../repositories');
+const { aihRepository, examRepository, consultationRepository } = require('../repositories');
 const {
-  AIH_STATUS, EXAM_CATEGORY, EXAM_STATUS, OPEN_AIH_CRITERIA, CORE_REGULATION_STATUSES,
+  AIH_STATUS, EXAM_CATEGORY, EXAM_STATUS, CONSULTATION_STATUS, OPEN_AIH_CRITERIA, CORE_REGULATION_STATUSES,
 } = require('../constants');
 
 async function aihStatus() {
@@ -33,8 +33,24 @@ async function pendingExams() {
 
   const imagem = count(EXAM_CATEGORY.IMAGEM);
   const laboratorial = count(EXAM_CATEGORY.LABORATORIAL);
-  const outros = count(EXAM_CATEGORY.NAO_CLASSIFICADO);
+  const outros = count(EXAM_CATEGORY.OUTROS);
   return { data: { imagem, laboratorial, outros, total: imagem + laboratorial + outros } };
 }
 
-module.exports = { aihStatus, pendingExams };
+/**
+ * Consultas pendentes por especialidade, só de AIHs ambulatoriais abertas (mesmo critério dos exames).
+ * A especialidade é texto livre, então a lista é dinâmica: ordenada da maior para a menor quantidade
+ * (empate: ordem alfabética).
+ */
+async function pendingConsultations() {
+  const aihIds = await aihRepository.listOpenIds(OPEN_AIH_CRITERIA);
+  const rows = aihIds.length
+    ? await consultationRepository.countBySpecialty({ status: CONSULTATION_STATUS.PENDENTE, aihIds })
+    : [];
+  const porEspecialidade = rows
+    .map(({ specialty, count }) => ({ especialidade: specialty, total: count }))
+    .sort((a, b) => b.total - a.total || a.especialidade.localeCompare(b.especialidade, 'pt-BR'));
+  return { data: { total: porEspecialidade.reduce((sum, r) => sum + r.total, 0), porEspecialidade } };
+}
+
+module.exports = { aihStatus, pendingExams, pendingConsultations };

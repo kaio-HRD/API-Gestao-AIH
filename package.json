@@ -11,7 +11,11 @@
     "db:seed-sql": "node scripts/generate-seed-sql.js",
     "user:create-ti": "node scripts/create-admin.js",
     "sync:mock": "node scripts/sync-mock.js",
-    "sync:mock:dry": "node scripts/sync-mock.js --dry-run"
+    "sync:mock:dry": "node scripts/sync-mock.js --dry-run",
+    "sync:schedule": "node scripts/sync-schedule.js",
+    "sync:items": "node scripts/sync-scheduling-items.js",
+    "sync:items:mock": "node scripts/sync-scheduling-items.js --mock",
+    "oracle:encoding": "node scripts/check-encoding.js"
   },
   "engines": {
     "node": ">=20"

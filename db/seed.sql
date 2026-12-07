@@ -44,7 +44,7 @@ INSERT INTO exams (id, aih_id, name, category, status, scheduled_at, notes) VALU
   (5, '35260000003', 'Radiografia de quadril', 'Imagem', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
   (6, '35260000003', 'Coagulograma', 'Laboratorial', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
   (7, '35260000004', 'Biometria ocular', 'Imagem', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
-  (8, '35260000005', 'Papanicolau', 'Laboratorial', 'Em acompanhamento', '2026-12-02T12:00:00.000Z', 'Aguardando laudo do laboratório'),
+  (8, '35260000005', 'Papanicolau', 'Laboratorial', 'Agendado', '2026-12-02T12:00:00.000Z', 'Aguardando laudo do laboratório'),
   (9, '35260000006', 'Eletrocardiograma', 'Imagem', 'Concluído', '2026-11-20T12:00:00.000Z', NULL),
   (10, '35260000008', 'Audiometria', 'outros', 'Pendente', '2026-12-07T12:00:00.000Z', NULL),
   (11, '35260000009', 'Ressonância magnética de pelve', 'Imagem', 'Pendente', NULL, 'AIH cancelada: não entra no dashboard');
@@ -55,7 +55,7 @@ INSERT INTO consultations (id, aih_id, specialty, status, scheduled_at, notes) V
   (1, '35260000001', 'Anestesiologia', 'Pendente', NULL, NULL),
   (2, '35260000002', 'Cardiologia', 'Pendente', NULL, 'Risco cirúrgico'),
   (3, '35260000003', 'Anestesiologia', 'Concluída', '2026-11-22', NULL),
-  (4, '35260000004', 'Oftalmologia', 'Em acompanhamento', '2026-11-22', NULL),
+  (4, '35260000004', 'Oftalmologia', 'Agendado', '2026-11-22', NULL),
   (5, '35260000005', 'Ginecologia', 'Concluída', '2026-11-22', NULL),
   (6, '35260000008', 'Anestesiologia', 'Concluída', '2026-11-22', NULL);
 
@@ -72,8 +72,8 @@ INSERT INTO contact_attempts (id, aih_id, reason, outcome, notes, created_at) VA
 
 SELECT setval(pg_get_serial_sequence('contact_attempts', 'id'), (SELECT max(id) FROM contact_attempts));
 
-INSERT INTO checklist_aihs (id, aih_id, required_fild, required_fild_obs, fild_22, fild_22_obs, opme, opme_obs, personal_document, personal_document_obs, created_at) VALUES
-  (1, '35260000003', true, '', true, '', true, 'Prótese cimentada; orçamento anexado', false, 'Falta cópia do cartão SUS', '2026-11-10T12:00:00.000Z');
+INSERT INTO checklist_aihs (id, aih_id, required_field, field_22, opme, personal_document, general_obs_nir, general_obs_pit_stop, created_at) VALUES
+  (1, '35260000003', true, true, true, false, '', 'Falta cópia do cartão SUS', '2026-11-10T12:00:00.000Z');
 
 SELECT setval(pg_get_serial_sequence('checklist_aihs', 'id'), (SELECT max(id) FROM checklist_aihs));
 

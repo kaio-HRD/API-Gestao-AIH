@@ -1,4 +1,5 @@
-const { getPool } = require('./pool');
+const { getPool, queryAsActor } = require('./pool');
+const { iso } = require('./helpers');
 
 const COLS = `id, aih_id, specialty, status, to_char(scheduled_at, 'YYYY-MM-DD') AS scheduled_at, notes`;
 
@@ -45,8 +46,19 @@ module.exports = {
     return rows[0].n;
   },
 
-  async create(data) {
+  async countBySpecialty({ status, aihIds }) {
     const { rows } = await getPool().query(
+      `SELECT specialty, count(*)::int AS count FROM consultations
+        WHERE status = $1 AND aih_id = ANY($2::varchar[])
+        GROUP BY specialty`,
+      [status, aihIds],
+    );
+    return rows;
+  },
+
+  // `actor` = usuário logado: o trigger trg_consultations_status_history grava o responsável no histórico de status.
+  async create(data, actor) {
+    const { rows } = await queryAsActor(actor,
       `INSERT INTO consultations (aih_id, specialty, status, scheduled_at, notes)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING ${COLS}`,
@@ -55,7 +67,7 @@ module.exports = {
     return mapRow(rows[0]);
   },
 
-  async update(id, patch) {
+  async update(id, patch, actor) {
     const sets = [];
     const params = [id];
     for (const [key, column] of Object.entries(UPDATABLE)) {
@@ -64,15 +76,34 @@ module.exports = {
       sets.push(`${column} = $${params.length}`);
     }
     if (!sets.length) return this.findById(id);
-    const { rows } = await getPool().query(
+    const { rows } = await queryAsActor(actor,
       `UPDATE consultations SET ${sets.join(', ')} WHERE id = $1 RETURNING ${COLS}`,
       params,
     );
     return mapRow(rows[0]) || null;
   },
 
-  async remove(id) {
-    const { rowCount } = await getPool().query('DELETE FROM consultations WHERE id = $1', [id]);
+  // O trigger grava no histórico a linha 'Removido' (com `actor`); o histórico não é apagado junto com a consulta.
+  async remove(id, actor) {
+    const { rowCount } = await queryAsActor(actor, 'DELETE FROM consultations WHERE id = $1', [id]);
     return rowCount > 0;
+  },
+
+  /** Histórico de status da consulta, do mais antigo para o mais novo (inclui a linha 'Removido', se foi apagada). */
+  async findStatusHistory(consultationId) {
+    const { rows } = await getPool().query(
+      `SELECT id, consultation_id, aih_id, previous_status, status, changed_at, changed_by_id, changed_by_name
+         FROM consultation_status_history WHERE consultation_id = $1 ORDER BY changed_at, id`,
+      [consultationId],
+    );
+    return rows.map((r) => ({
+      id: Number(r.id), // bigserial volta como string
+      consultationId: r.consultation_id,
+      aihId: r.aih_id,
+      previousStatus: r.previous_status,
+      status: r.status,
+      changedAt: iso(r.changed_at),
+      changedBy: r.changed_by_id || r.changed_by_name ? { id: r.changed_by_id, name: r.changed_by_name } : null,
+    }));
   },
 };

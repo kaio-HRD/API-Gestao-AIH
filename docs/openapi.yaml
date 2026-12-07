@@ -25,9 +25,9 @@ info:
       | Acesso total (level 90) | tudo, exceto `roles.manage` e usuários de TI |
       | PIT STOP (10) | checklist (`checklist.write`) |
       | Call center (10) | contatos (`contacts.write`) e agendamento de exames (`exams.schedule`) |
-      | NIR (10) | exames, consultas, cadastro de AIH, status manual da AIH e marcar duplicada |
+      | NIR (10) | exames, consultas, cadastro de AIH, status manual da AIH, marcar duplicada e devolver o checklist ao PIT STOP (`checklist.return`) |
 
-      `POST /aihs/sync` exige `aihs.sync` (TI e Acesso total). **Hierarquia**: um usuário só vê, cria, edita, inativa ou redefine a senha de usuários de perfil com `level` menor ou igual ao seu.
+      `POST /aihs/sync` e `POST /scheduling-items/sync` exigem `aihs.sync` (TI e Acesso total). `POST /procedures` e `PATCH /procedures/:id` exigem `procedures.write` (TI e Acesso total); `GET /procedures` (`procedures.read`) todos os perfis consultam. **Hierarquia**: um usuário só vê, cria, edita, inativa ou redefine a senha de usuários de perfil com `level` menor ou igual ao seu.
       O sistema nunca fica sem TI ativo (`409 ULTIMO_TI_ATIVO`).
     - **Repositório**: `memory` (padrão, com seed fictício) ou `postgres`. Com `REPOSITORY=postgres` os dados vêm do PostgreSQL; as AIHs e pacientes são alimentados pela sincronização com o Oracle (MV) — ver `POST /aihs/sync`.
 
@@ -38,11 +38,11 @@ info:
        a AIH é criada normalmente e a resposta traz `meta.possibleDuplicate = true`. *AIH ambulatorial aberta* = origem `Ambulatorial`
        e status diferente de `AIH duplicada`, `AIH cancelada`, `Cirurgia executada` e `Cirurgia cancelada`.
     3. **Promoção automática.** Exames e consultas pertencem à **AIH**. Ao atualizar (`PATCH`) ou remover (`DELETE`) um exame ou consulta,
-       se a AIH ambulatorial `Em tratativa pelo NIR` tiver **pelo menos um item** (exame ou consulta) e **todos concluídos** (nenhum `Pendente` nem `Em acompanhamento`), ela passa a `Pronto para envio`.
+       se a AIH ambulatorial `Em tratativa pelo NIR` tiver **pelo menos um item** (exame ou consulta) e **todos concluídos** (nenhum `Pendente` nem `Agendado`), ela passa a `Pronto para envio`.
        **AIH sem nenhum exame e sem nenhuma consulta não é promovida**: o pit stop confirma os documentos (checklist), a AIH entra em tratativa vazia
        e é o NIR quem lança os exames e consultas.
        As AIHs promovidas vêm em `meta.aihsPromovidas` (o `DELETE` por isso responde `200` com corpo, não `204`).
-       **Sentido inverso:** se a AIH está em `Pronto para envio` e entra um exame/consulta não concluído (`POST`) ou um item é reaberto (`PATCH` para `Pendente`/`Em acompanhamento`),
+       **Sentido inverso:** se a AIH está em `Pronto para envio` e entra um exame/consulta não concluído (`POST`) ou um item é reaberto (`PATCH` para `Pendente`/`Agendado`),
        ela volta para `Em tratativa pelo NIR`. Qualquer mudança automática vem em `meta.aihStatusAlterado`. Item já concluído não rebaixa.
        Só `Pronto para envio` é rebaixada (`Enviado aguardando regulação` e as etapas seguintes não mudam).
     9. **Data de agendamento** (`scheduledAt`) em exames (**data e hora**, ISO 8601, devolvida em UTC) e consultas (só data, `YYYY-MM-DD`): opcional ao criar, obrigatória para qualquer status diferente de `Pendente`
@@ -57,6 +57,11 @@ info:
     8. **Checklist (pit-stop)** é um por AIH: `GET`/`PUT /aihs/{id}/checklist`. Com os quatro itens marcados como OK, a AIH ambulatorial
        `Novo sem tratativa` passa a `Em tratativa pelo NIR` (a transição vem em `meta.aihStatusAlterado`). O checklist **nunca** leva a AIH
        a `Pronto para envio` e desmarcar um item depois não rebaixa o status.
+       **Devolução ao PIT STOP:** o NIR (`checklist.return`; também Acesso total e TI) devolve os itens que o PIT STOP marcou como verificados, mas estão
+       incorretos, em `POST /aihs/{id}/checklist/return` (só AIH ambulatorial `Em tratativa pelo NIR`). A operação é atômica: registra a devolução (motivo, itens,
+       responsável e data), desmarca os itens devolvidos e move a AIH para `Em tratativa pelo PIT STOP`. Ela é encerrada (`resolvedAt`) quando o PIT STOP reenvia os
+       quatro itens como `true`; as rodadas anteriores são preservadas (`GET /aihs/{id}/checklist/returns`) e `GET /aihs/{id}/checklist` traz `pendingReturn`.
+       Essa volta NIR → PIT STOP existe **somente** por este endpoint: não é transição manual e `PATCH /aihs/{id}/status` não a aceita.
     10. **Fluxo de status da AIH ambulatorial.**
        Automáticas (o back muda sozinho; vêm em `meta.aihStatusAlterado`):
        `Novo sem tratativa` → `Em tratativa pelo PIT STOP` (ao marcar **ao menos um** item do checklist) →
@@ -66,7 +71,9 @@ info:
        `Pronto para envio` → `Enviado aguardando regulação` (marcado como enviado) → `Aguardando agendamento` (liberado pela regulação) →
        `Agendada` (marcado agendado) → `Cirurgia executada` **ou** `Cirurgia cancelada`.
        `AIH cancelada` pode ser marcada até `Aguardando agendamento`. `Cirurgia executada`, `Cirurgia cancelada`, `AIH cancelada` e `AIH duplicada` são finais.
-       `GET /aihs/{id}` devolve `allowedNextStatuses` com as opções manuais do momento.
+       **Auditoria** (permissão `aihs.audit`: perfil `AUDITOR`, além de `TI` e `ACESSO_TOTAL`): `Novo sem tratativa` → `Cirurgia executada` direto, sem passar
+       por PIT STOP, NIR e regulação. É independente das manuais: o `AUDITOR` não tem `aihs.status` (não cancela nem envia) e o `NIR` não faz esta baixa.
+       `GET /aihs/{id}` devolve `allowedNextStatuses` com as opções do momento **para o usuário logado** (manuais e/ou de auditoria).
   contact:
     name: Equipe NIR
 servers:
@@ -89,12 +96,18 @@ tags:
     description: Exames da AIH.
   - name: Consultas
     description: Consultas da AIH.
+  - name: Cirurgias
+    description: Cirurgia da AIH depois da liberação da regulação (agendar, remarcar, cancelar, concluir).
   - name: Checklist
     description: Checklist (pit-stop) da AIH.
   - name: Contatos
     description: Tentativas de contato do call center e seus limites.
   - name: Lookups
-    description: Listas de domínio (enums, especialidades, procedimentos SIGTAP).
+    description: Listas de domínio (enums, especialidades e procedimentos SIGTAP cadastrados).
+  - name: Procedimentos
+    description: Procedimentos SIGTAP e flag de alto custo. Sem lista fixa - a tabela é alimentada pelas AIHs e por POST /procedures.
+  - name: Itens de agendamento
+    description: Itens de agendamento do MV (exame de imagem e ambulatório), lidos do Postgres e alimentados pelo sync do Oracle.
 
 security:
   - bearerAuth: []
@@ -172,8 +185,39 @@ paths:
                     properties:
                       imagem: { type: integer }
                       laboratorial: { type: integer }
-                      naoClassificado: { type: integer }
+                      outros: { type: integer }
                       total: { type: integer }
+
+  /dashboard/pending-consultations:
+    get:
+      tags: [Dashboard]
+      summary: Consultas pendentes por especialidade
+      description: |
+        Considera apenas consultas com status **Pendente** de **AIHs ambulatoriais abertas** (mesmo critério de
+        `/dashboard/pending-exams`). A especialidade é texto livre, por isso `porEspecialidade` é uma lista dinâmica,
+        da maior para a menor quantidade (empate em ordem alfabética). Sem consultas pendentes: `total: 0` e lista vazia.
+      operationId: getDashboardPendingConsultations
+      responses:
+        '200':
+          description: Contagens.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer }
+                      porEspecialidade:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            especialidade: { type: string, example: Cardiologia }
+                            total: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /patients:
     get:
@@ -224,7 +268,7 @@ paths:
     get:
       tags: [Pacientes]
       summary: Resumo de exames e consultas por situação
-      description: Agrupa exames e consultas em pendentes, em acompanhamento e concluídos(as), com contagens.
+      description: Agrupa exames e consultas em pendentes, agendados e concluídos(as), com contagens.
       operationId: getPatientSummary
       parameters:
         - $ref: '#/components/parameters/PatientIdPath'
@@ -291,24 +335,24 @@ paths:
         - name: origin
           in: query
           schema: { $ref: '#/components/schemas/Origin' }
-        - name: createdFrom
+        - name: requestedFrom
           in: query
-          description: Início do período de criação. `YYYY-MM-DD` (início do dia, UTC) ou data e hora ISO 8601.
+          description: Início do período de requisição (`requestedAt`). `YYYY-MM-DD` (início do dia, UTC) ou data e hora ISO 8601.
           schema: { type: string, example: '2026-11-01' }
-        - name: createdTo
+        - name: requestedTo
           in: query
-          description: Fim do período de criação. `YYYY-MM-DD` (fim do dia, UTC) ou data e hora ISO 8601.
+          description: Fim do período de requisição (`requestedAt`). `YYYY-MM-DD` (fim do dia, UTC) ou data e hora ISO 8601.
           schema: { type: string, example: '2026-11-30' }
         - name: sort
           in: query
           description: |
             `campo` ou `campo:asc|desc` (asc por padrão quando o sentido é omitido).
-            Campos: `createdAt`, `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `highCost`, `status`, `origin`.
+            Campos: `createdAt`, `requestedAt`, `id`, `patient`, `procedure`, `procedureCode`, `specialty`, `highCost`, `status`, `origin`.
           schema:
             type: string
             default: 'createdAt:desc'
-            pattern: '^(createdAt|id|patient|procedure|procedureCode|specialty|highCost|status|origin)(:(asc|desc))?$'
-            example: 'createdAt:desc'
+            pattern: '^(createdAt|requestedAt|id|patient|procedure|procedureCode|specialty|highCost|status|origin)(:(asc|desc))?$'
+            example: 'requestedAt:desc'
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
       responses:
@@ -328,8 +372,9 @@ paths:
       tags: [AIHs]
       summary: Criar AIH
       description: |
-        - `procedure` é opcional **se** `procedureCode` existir na lista SIGTAP (preenchido a partir dela);
+        - `procedure` é opcional **se** `procedureCode` já estiver cadastrado em `procedures_hight_cost` (preenchido a partir dele);
           caso contrário é obrigatório (`422`).
+        - Procedimento novo (código ainda fora da tabela) é **cadastrado junto com a AIH**, com `highCost = false`.
         - Não há campo de custo na criação: `highCost` é derivado do procedimento (tabela `procedures_hight_cost`).
         - Origem `Urgência` nasce `Resolvida (urgência)` e somente leitura; origem `Ambulatorial` nasce `Novo sem tratativa`.
         - Se já houver AIH ambulatorial aberta do mesmo paciente com o mesmo procedimento, a AIH **é criada** e `meta.possibleDuplicate` vem `true`.
@@ -374,8 +419,12 @@ paths:
       tags: [AIHs]
       summary: Sincronizar AIHs do Oracle (MV) para o PostgreSQL
       description: |
-        Busca no Oracle as AIHs criadas no período e grava pacientes (upsert por `prontuario`) e AIHs (upsert pelo número).
-        Idempotente. O status definido pelo NIR **não é sobrescrito**; só AIH cancelada no MV vira `AIH cancelada`.
+        Busca no Oracle (view `DBAMV.VW_AIH_NIR_PROCEDIMENTOS`) as AIHs criadas no período e grava pacientes (upsert por `prontuario`) e AIHs (upsert pelo número).
+        A view não tem filtro de data: o período `from`/`to` é aplicado no `WHERE` da consulta.
+        Idempotente. O status definido pelo NIR **não é sobrescrito**; só AIH ambulatorial cancelada no MV vira `AIH cancelada`
+        (Urgência e Internação ficam sempre `Resolvida (urgência)`).
+        **AIH com status `ABERTO` no MV não é gravada**: só entra depois de fechada/assinada (ou cancelada) e é contada em `skippedOpen`.
+        Cada execução fica registrada em `aih_sync_runs` (ver `GET /aihs/sync/history` e `GET /aihs/sync/status`).
         Exige `REPOSITORY=postgres`. Sem `from`/`to`, usa os últimos `AIH_SYNC_DAYS_BACK` dias.
         Respostas de erro: `409 SYNC_REQUER_POSTGRES`, `409 SYNC_EM_ANDAMENTO`, `422 PERIODO_INVALIDO`.
       operationId: syncAihs
@@ -406,6 +455,7 @@ paths:
                       inserted: { type: integer }
                       updated: { type: integer, description: AIHs que já existiam (mesmo sem mudança). }
                       skipped: { type: integer, description: Linhas inválidas ignoradas. }
+                      skippedOpen: { type: integer, description: AIHs ainda `ABERTO` no MV, ignoradas até serem fechadas. }
                   meta:
                     type: object
                     properties:
@@ -415,6 +465,57 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/sync/status:
+    get:
+      tags: [AIHs]
+      summary: Situação da sincronização (última vez, atraso, alerta)
+      description: |
+        Para o front mostrar "Dados atualizados às HH:MM" e um aviso quando a sincronização parar. Qualquer perfil com `aihs.read`.
+        - `stale` (atrasado): a última sincronização **com sucesso** passou do limite (`thresholdMinutes`): `AIH_SYNC_STALE_BUSINESS_MINUTES`
+          (padrão 65) no horário de movimento e `AIH_SYNC_STALE_OFF_MINUTES` (padrão 240) fora dele. `null` quando só há sync manual.
+        - `suspect`: no horário de movimento, as últimas `AIH_SYNC_SUSPECT_ZERO_RUNS` (padrão 4) sincronizações não trouxeram nenhuma AIH
+          (a view pode estar vazia ou quebrada, mesmo com o sync rodando).
+        - `message`: texto pronto para exibir quando `stale` ou `suspect`; senão `null`.
+        - `mode`: `schedule` (faixas), `interval` (intervalo fixo), `manual` ou `unavailable` (REPOSITORY diferente de postgres).
+      operationId: getAihSyncStatus
+      responses:
+        '200':
+          description: Situação do sync.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AihSyncStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /aihs/sync/history:
+    get:
+      tags: [AIHs]
+      summary: Histórico das sincronizações
+      description: |
+        Mais recentes primeiro. Exige `aihs.sync` (TI e Acesso total). Cada execução (agendada, por intervalo ou manual) é gravada em
+        `aih_sync_runs`; linhas com mais de `AIH_SYNC_RUNS_RETENTION_DAYS` dias (padrão 90) são apagadas sozinhas.
+      operationId: listAihSyncRuns
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: status, in: query, schema: { type: string, enum: [ok, erro, executando] } }
+      responses:
+        '200':
+          description: Execuções.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AihSyncRun' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
   /aihs/{id}:
@@ -444,7 +545,9 @@ paths:
       description: |
         Só as transições **manuais** do fluxo são aceitas (veja a regra 10): `Pronto para envio` → `Enviado aguardando regulação` → `Aguardando agendamento`
         → `Agendada` → `Cirurgia executada` | `Cirurgia cancelada`, além de `AIH cancelada` até `Aguardando agendamento`.
-        `Em tratativa pelo PIT STOP`, `Em tratativa pelo NIR` e `Pronto para envio` são automáticos. Qualquer outra transição: `409 TRANSICAO_STATUS_INVALIDA`
+        `Em tratativa pelo PIT STOP`, `Em tratativa pelo NIR` e `Pronto para envio` são automáticos.
+        Perfil com `aihs.audit` (Auditor): além disso (ou só isso, se não tiver `aihs.status`), `Novo sem tratativa` → `Cirurgia executada`.
+        Permissão: `aihs.status` **ou** `aihs.audit`; o que cada uma permite é decidido por transição. Qualquer outra transição: `409 TRANSICAO_STATUS_INVALIDA`
         (`details`: `from`, `to`, `allowed`). Use `allowedNextStatuses` do `GET /aihs/{id}` para montar os botões.
 
         Restrições:
@@ -515,11 +618,40 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
+  /aihs/{id}/status-history:
+    get:
+      tags: [AIHs]
+      summary: Histórico de status da AIH e tempo em cada status
+      description: |
+        Uma linha por passagem, da mais antiga para a atual (`leftAt: null`, duração até agora). Gravado pelo trigger
+        `trg_aihs_status_history` a cada mudança de status (e na criação). `changedBy` é o usuário logado que fez a mudança
+        (inclusive as automáticas disparadas pelo checklist, exames e consultas); `null` no sync do Oracle e em AIHs
+        anteriores à migration 008. `totalsByStatus` soma as passagens de cada status (a AIH pode voltar a um status).
+        Um único `PUT` do checklist com os 4 itens leva Novo -> NIR numa só mudança, sem passagem pelo PIT STOP.
+      operationId: getAihStatusHistory
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      responses:
+        '200':
+          description: Histórico.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AihStatusHistory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
   /aihs/{id}/checklist:
     get:
       tags: [Checklist]
       summary: Obter o checklist (pit-stop) da AIH
-      description: "`404` se a AIH não existe ou ainda não tem checklist preenchido."
+      description: |
+        `404` se a AIH não existe ou ainda não tem checklist preenchido.
+        `pendingReturn` traz a devolução aberta feita pelo NIR (a mesma de `POST /aihs/{id}/checklist/return`) ou `null` quando não há.
       operationId: getChecklist
       parameters:
         - $ref: '#/components/parameters/AihIdPath'
@@ -531,7 +663,7 @@ paths:
               schema:
                 type: object
                 properties:
-                  data: { $ref: '#/components/schemas/Checklist' }
+                  data: { $ref: '#/components/schemas/ChecklistDetail' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/ValidationError' }
     put:
@@ -554,7 +686,6 @@ paths:
               requiredField: true
               field22: true
               opme: false
-              opmeObs: Sem OPME
               personalDocument: true
       responses:
         '200':
@@ -579,6 +710,157 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ReadOnlyConflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{id}/checklist/returns:
+    get:
+      tags: [Checklist]
+      summary: Histórico de devoluções do checklist ao PIT STOP
+      description: |
+        Todas as rodadas de devolução da AIH, da mais recente para a mais antiga. Nenhuma rodada é apagada nem sobrescrita:
+        `resolvedAt` nulo indica a devolução aberta. AIH sem devoluções responde `data: []`. `404` se a AIH não existe.
+        Permissão: `checklist.read` (todos os perfis).
+      operationId: listChecklistReturns
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      responses:
+        '200':
+          description: Devoluções.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ChecklistReturn' }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer, example: 1 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{id}/checklist/return:
+    post:
+      tags: [Checklist]
+      summary: Devolver o checklist ao PIT STOP (NIR)
+      description: |
+        Permissão: `checklist.return` (NIR, Acesso total e TI). O PIT STOP não tem esta permissão.
+        O NIR devolve itens que o PIT STOP marcou como verificados, mas estão incorretos. O responsável (`returnedBy`) vem do usuário logado, nunca do corpo.
+
+        Numa única operação atômica: registra a devolução e seus itens, desmarca (`false`) os itens devolvidos no checklist, move a AIH de
+        `Em tratativa pelo NIR` para `Em tratativa pelo PIT STOP` e registra o responsável em `GET /aihs/{id}/status-history`.
+        A devolução é encerrada (`resolvedAt`) quando o PIT STOP reenvia os quatro itens como `true` em `PUT /aihs/{id}/checklist`.
+        Só pode haver uma devolução aberta por AIH.
+
+        Regras, nesta ordem:
+        1. AIH de urgência ou internação: `409 AIH_URGENCIA_SOMENTE_LEITURA`.
+        2. Checklist inexistente: `404`.
+        3. Já existe devolução aberta: `409 DEVOLUCAO_ABERTA_EXISTENTE`.
+        4. Status diferente de `Em tratativa pelo NIR`: `409 AIH_STATUS_NAO_PERMITE_DEVOLUCAO` com `details` contendo `status` e `allowed`.
+        5. Item que não está `true` no checklist: `422 ITEM_NAO_MARCADO_PELO_PITSTOP`, com os itens inválidos em `details`.
+
+        Corpo com `items` vazio, itens duplicados ou item desconhecido: `422 VALIDATION_ERROR`.
+      operationId: returnChecklistToPitStop
+      parameters:
+        - $ref: '#/components/parameters/AihIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChecklistReturnCreate' }
+            example:
+              reason: Documentos ilegíveis
+              items:
+                - { item: opme, note: Falta cotação }
+                - { item: personalDocument }
+      responses:
+        '201':
+          description: Devolução registrada. A AIH volta para `Em tratativa pelo PIT STOP`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ChecklistReturn' }
+                  meta:
+                    type: object
+                    properties:
+                      aihStatusAlterado:
+                        type: object
+                        properties:
+                          aihId: { type: string }
+                          from: { $ref: '#/components/schemas/AihStatus' }
+                          to: { $ref: '#/components/schemas/AihStatus' }
+              example:
+                data:
+                  id: 1
+                  aihId: '35260000002'
+                  returnedAt: '2026-12-06T18:30:00.000Z'
+                  returnedBy: { id: '5', name: Maria NIR }
+                  reason: Documentos ilegíveis
+                  resolvedAt: null
+                  items:
+                    - { item: opme, note: Falta cotação }
+                meta:
+                  aihStatusAlterado:
+                    aihId: '35260000002'
+                    from: Em tratativa pelo NIR
+                    to: Em tratativa pelo PIT STOP
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: "`AIH_URGENCIA_SOMENTE_LEITURA`, `DEVOLUCAO_ABERTA_EXISTENTE` ou `AIH_STATUS_NAO_PERMITE_DEVOLUCAO`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                statusNaoPermite:
+                  summary: A AIH não está em tratativa pelo NIR
+                  value:
+                    error:
+                      code: AIH_STATUS_NAO_PERMITE_DEVOLUCAO
+                      message: A AIH está "Em tratativa pelo PIT STOP" e não permite devolver o checklist ao PIT STOP
+                      details: { status: Em tratativa pelo PIT STOP, allowed: [Em tratativa pelo NIR] }
+                devolucaoAberta:
+                  summary: Já existe devolução aberta
+                  value:
+                    error:
+                      code: DEVOLUCAO_ABERTA_EXISTENTE
+                      message: A AIH 35260000002 já tem uma devolução do checklist em aberto; aguarde o PIT STOP reenviar os itens
+                      details: { aihId: '35260000002', returnId: 1 }
+                urgencia:
+                  summary: AIH de urgência
+                  value:
+                    error:
+                      code: AIH_URGENCIA_SOMENTE_LEITURA
+                      message: A AIH 35260000006 é de urgência e está em modo somente leitura (apenas consulta e histórico).
+                      details: { aihId: '35260000006' }
+        '422':
+          description: "`VALIDATION_ERROR` (corpo inválido) ou `ITEM_NAO_MARCADO_PELO_PITSTOP` (item que o PIT STOP não marcou como verificado)."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                itemNaoMarcado:
+                  summary: Item que está false no checklist
+                  value:
+                    error:
+                      code: ITEM_NAO_MARCADO_PELO_PITSTOP
+                      message: Só é possível devolver itens que o PIT STOP marcou como verificados
+                      details:
+                        - { in: body, path: items, item: opme, message: 'O item "opme" não está marcado como verificado pelo PIT STOP' }
+                corpoInvalido:
+                  summary: Corpo inválido
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Dados de entrada inválidos
+                      details:
+                        - { in: body, path: items, message: Informe ao menos um item }
 
   /aihs/{aihId}/exams:
     get:
@@ -610,7 +892,10 @@ paths:
     post:
       tags: [Exames]
       summary: Criar exame na AIH
-      description: Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      description: |
+        Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        O lançamento fica registrado no histórico de status do exame, com o usuário logado como responsável
+        (`GET /exams/{id}/status-history`).
       operationId: createExam
       parameters:
         - $ref: '#/components/parameters/AihIdParam'
@@ -661,9 +946,12 @@ paths:
         as promovidas vêm em `meta.aihsPromovidas`.
 
         **Permissão:** `exams.write` (NIR, Acesso total, TI) altera qualquer campo. Quem tem só `exams.schedule` (**call center**)
-        só pode informar/alterar `scheduledAt` e levar o exame para `Em acompanhamento` (que exige a data). Não pode alterar
+        só pode informar/alterar `scheduledAt` e levar o exame para `Agendado` (que exige a data). Não pode alterar
         os demais campos, remover a data, voltar para `Pendente`, concluir nem mexer em exame concluído
         (`403 CAMPO_SEM_PERMISSAO`, `STATUS_SEM_PERMISSAO` ou `EXAME_CONCLUIDO_SEM_PERMISSAO`).
+
+        **Histórico:** toda mudança de `status` grava uma linha em `GET /exams/{id}/status-history` com o usuário logado
+        (quem agendou, quem concluiu). Alterar só `notes`, `scheduledAt`, `name` ou `category` não gera linha.
       operationId: updateExam
       parameters:
         - $ref: '#/components/parameters/ExamIdPath'
@@ -693,6 +981,7 @@ paths:
       description: |
         Bloqueado se a AIH for de urgência. Remover o último item pendente pode **promover a AIH** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
+        O histórico de status **não** é apagado: ganha a linha `Removido` (com quem removeu).
       operationId: deleteExam
       parameters:
         - $ref: '#/components/parameters/ExamIdPath'
@@ -708,6 +997,44 @@ paths:
                   meta: { $ref: '#/components/schemas/PromotionMeta' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /exams/{id}/status-history:
+    get:
+      tags: [Exames]
+      summary: Histórico de status do exame e tempo em cada status
+      description: |
+        Uma linha por passagem, da mais antiga para a atual (`leftAt: null`, duração até agora). A **primeira passagem é o
+        lançamento do exame** (`previousStatus: null`; `changedBy` = quem lançou). As seguintes mostram quem mudou o status
+        (ex.: o call center que agendou, o NIR que concluiu). Gravado pelo trigger `trg_exams_status_history`
+        (migration 013) a cada lançamento, mudança de status e remoção.
+
+        **Como ler os tempos:** tempo de *pendente até agendado* = tempo em `Pendente`; de *agendado até concluído* =
+        tempo em `Agendado`. Se o exame voltar a um status (ex.: reaberto para `Pendente`), `periods` traz cada passagem
+        e `totalsByStatus` soma por status (`visits` = quantas vezes passou por ele).
+
+        Só mudança de **status** gera passagem: editar `notes`, `scheduledAt` (reagendar), `name` ou `category` não gera.
+        Exame criado já como `Agendado` tem uma única passagem (sem tempo em `Pendente`).
+
+        **Exame removido:** o histórico continua disponível (`currentStatus: Removido`, com `removedAt`/`removedBy`);
+        `Removido` não é uma passagem, só fecha a duração da última. `404` apenas se o id nunca existiu.
+        `changedBy: null` em exames anteriores à migration 013 (o tempo anterior a ela não é recuperável) e em alterações
+        feitas direto no banco.
+      operationId: getExamStatusHistory
+      parameters:
+        - $ref: '#/components/parameters/ExamIdPath'
+      responses:
+        '200':
+          description: Histórico.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ExamStatusHistory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
   /aihs/{aihId}/consultations:
@@ -734,7 +1061,10 @@ paths:
     post:
       tags: [Consultas]
       summary: Criar consulta na AIH
-      description: Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+      description: |
+        Bloqueado se a AIH for de urgência ou internação (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        O lançamento fica registrado no histórico de status da consulta, com o usuário logado como responsável
+        (`GET /consultations/{id}/status-history`).
       operationId: createConsultation
       parameters:
         - $ref: '#/components/parameters/AihIdParam'
@@ -782,6 +1112,7 @@ paths:
       description: |
         Bloqueado se a AIH for de urgência. Remover a última consulta pendente pode **promover a AIH** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
+        O histórico de status **não** é apagado: ganha a linha `Removido` (com quem removeu).
       operationId: deleteConsultation
       parameters:
         - $ref: '#/components/parameters/ConsultationIdPath'
@@ -804,6 +1135,9 @@ paths:
       description: |
         Informe ao menos um campo. Pode **promover AIHs** a `Pronto para envio` (regra 3);
         as promovidas vêm em `meta.aihsPromovidas`.
+
+        **Histórico:** toda mudança de `status` grava uma linha em `GET /consultations/{id}/status-history` com o usuário
+        logado. Alterar só `notes`, `scheduledAt` ou `specialty` não gera linha.
       operationId: updateConsultation
       parameters:
         - $ref: '#/components/parameters/ConsultationIdPath'
@@ -824,6 +1158,213 @@ paths:
                 properties:
                   data: { $ref: '#/components/schemas/Consultation' }
                   meta: { $ref: '#/components/schemas/PromotionMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /consultations/{id}/status-history:
+    get:
+      tags: [Consultas]
+      summary: Histórico de status da consulta e tempo em cada status
+      description: |
+        Mesmo formato e regras do histórico do exame (`GET /exams/{id}/status-history`): uma linha por passagem, a
+        primeira é o lançamento (`changedBy` = quem lançou); tempo de *pendente até agendado* = tempo em `Pendente`; de
+        *agendado até concluída* = tempo em `Agendado`. Gravado pelo trigger `trg_consultations_status_history`
+        (migration 013). Só mudança de **status** gera passagem (editar `notes`, `scheduledAt` ou `specialty` não gera).
+        Consulta removida continua com histórico (`currentStatus: Removido`); `404` apenas se o id nunca existiu.
+      operationId: getConsultationStatusHistory
+      parameters:
+        - $ref: '#/components/parameters/ConsultationIdPath'
+      responses:
+        '200':
+          description: Histórico.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ConsultationStatusHistory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /aihs/{aihId}/surgeries:
+    get:
+      tags: [Cirurgias]
+      summary: Listar cirurgias da AIH
+      description: Do registro mais antigo para o mais novo (inclui as remarcadas e canceladas, que são o histórico de datas).
+      operationId: listSurgeries
+      parameters:
+        - $ref: '#/components/parameters/AihIdParam'
+      responses:
+        '200':
+          description: Cirurgias.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Surgery' }
+                  meta: { $ref: '#/components/schemas/TotalMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Cirurgias]
+      summary: Registrar cirurgia da AIH
+      description: |
+        Só depois da liberação da regulação: a AIH precisa estar em `Aguardando agendamento` ou `Agendada`
+        (`409 AIH_NAO_LIBERADA_PARA_CIRURGIA`). Bloqueado em AIH de urgência (`409 AIH_URGENCIA_SOMENTE_LEITURA`).
+        Só pode haver **uma cirurgia ativa** (`Pendente` ou `Agendada`) por AIH (`409 CIRURGIA_ATIVA_EXISTENTE`).
+        Sem corpo, cria `Pendente`. Com `status: Agendada`, `scheduledDate`, `scheduledTime` e `surgeon` são obrigatórios
+        (`422 AGENDAMENTO_OBRIGATORIO`). `scheduledBy` (quem agendou) é o usuário logado e não vem no corpo.
+      operationId: createSurgery
+      parameters:
+        - $ref: '#/components/parameters/AihIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SurgeryCreate' }
+            example:
+              surgicalNotice: '778899'
+              status: Agendada
+              scheduledDate: '2026-12-20'
+              scheduledTime: '08:30'
+              surgeon: Dra. Juliana Prado
+      responses:
+        '201':
+          description: Cirurgia criada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Surgery' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /surgeries/{id}:
+    get:
+      tags: [Cirurgias]
+      summary: Obter cirurgia
+      operationId: getSurgery
+      parameters:
+        - $ref: '#/components/parameters/SurgeryIdPath'
+      responses:
+        '200':
+          description: Cirurgia.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Surgery' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    patch:
+      tags: [Cirurgias]
+      summary: Atualizar cirurgia (agendar, concluir, cancelar, corrigir dados)
+      description: |
+        Informe ao menos um campo. Transições de `status`: `Pendente → Agendada | Cancelada` e `Agendada → Realizada | Cancelada`
+        (`409 TRANSICAO_STATUS_INVALIDA`). `Remarcada` **não** se pede aqui: use `POST /surgeries/{id}/reschedule`.
+
+        - Ir para `Agendada` exige `scheduledDate`, `scheduledTime` e `surgeon` já gravados ou enviados juntos
+          (`422 AGENDAMENTO_OBRIGATORIO`); `scheduledBy` passa a ser o usuário logado.
+        - Em cirurgia `Agendada`, mudar data ou hora só remarcando (`409 USE_REMARCAR`); cirurgião e observação podem ser alterados.
+        - Cirurgia `Realizada`, `Cancelada` ou `Remarcada` só aceita alterar `surgicalNotice` e `notes` (`409 CIRURGIA_ENCERRADA`).
+        - Bloqueado em AIH de urgência.
+      operationId: updateSurgery
+      parameters:
+        - $ref: '#/components/parameters/SurgeryIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SurgeryUpdate' }
+            example:
+              status: Realizada
+      responses:
+        '200':
+          description: Cirurgia atualizada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Surgery' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ReadOnlyConflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /surgeries/{id}/status-history:
+    get:
+      tags: [Cirurgias]
+      summary: Histórico de status da cirurgia e tempo em cada status
+      description: |
+        Mesmo formato e regras do histórico do exame e da consulta: uma linha por passagem, a primeira é o lançamento
+        (`changedBy` = quem lançou). Tempo de espera pelo agendamento = tempo em `Pendente`; tempo até a cirurgia =
+        tempo em `Agendada`. Gravado pelo trigger `trg_surgeries_status_history` (migration 015). Só mudança de **status**
+        gera passagem (editar `notes`, `surgeon` ou `surgicalNotice` não gera). `Realizada`, `Cancelada` e `Remarcada` são
+        status finais: a passagem fica aberta (`leftAt: null`) e a duração dela cresce até agora, então ignore-a nas contas.
+        Ao **remarcar**, a cirurgia antiga ganha a linha `Remarcada` e a nova começa a própria linha do tempo em `Agendada`
+        (o tempo em `Pendente` fica na cirurgia original; `rescheduledFromId` liga as duas).
+        `404` apenas se o id nunca existiu.
+      operationId: getSurgeryStatusHistory
+      parameters:
+        - $ref: '#/components/parameters/SurgeryIdPath'
+      responses:
+        '200':
+          description: Histórico.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SurgeryStatusHistory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /surgeries/{id}/reschedule:
+    post:
+      tags: [Cirurgias]
+      summary: Remarcar cirurgia
+      description: |
+        Só para cirurgia `Agendada` (`409 REMARCACAO_INVALIDA` nos demais casos). Em uma transação, a cirurgia atual vira `Remarcada`
+        e nasce uma **nova** `Agendada` com a nova data e hora, apontando para a antiga em `rescheduledFromId`; assim a data anterior
+        continua registrada em `GET /aihs/{aihId}/surgeries`. Cirurgião e aviso cirúrgico são mantidos se omitidos; `notes` vale só
+        para a nova (ex.: motivo). Data e hora iguais às atuais dão `422 REMARCACAO_SEM_MUDANCA`.
+        Responde `201` com a nova em `data` e a antiga (já `Remarcada`) em `meta.previous`.
+      operationId: rescheduleSurgery
+      parameters:
+        - $ref: '#/components/parameters/SurgeryIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SurgeryReschedule' }
+            example:
+              scheduledDate: '2026-12-27'
+              scheduledTime: '10:00'
+              notes: Paciente pediu outra data
+      responses:
+        '201':
+          description: Nova cirurgia agendada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Surgery' }
+                  meta:
+                    type: object
+                    properties:
+                      previous: { $ref: '#/components/schemas/Surgery' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ReadOnlyConflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
@@ -1001,7 +1542,7 @@ paths:
     get:
       tags: [Lookups]
       summary: Listas de domínio
-      description: Status, custos, origens, especialidades, procedimentos SIGTAP, categorias e motivos. Use para popular filtros e formulários.
+      description: Status, origens, especialidades, procedimentos SIGTAP (lidos da tabela `procedures_hight_cost`), categorias e motivos. Use para popular filtros e formulários.
       operationId: getLookups
       responses:
         '200':
@@ -1032,6 +1573,197 @@ paths:
                       contactReasons: { type: array, items: { $ref: '#/components/schemas/ContactReason' } }
                       contactOutcomes: { type: array, items: { $ref: '#/components/schemas/ContactOutcome' } }
 
+  /procedures:
+    get:
+      tags: [Procedimentos]
+      summary: Listar procedimentos (SIGTAP)
+      description: |
+        Lê a tabela `procedures_hight_cost`. Ela **não tem lista fixa**: os procedimentos entram sozinhos quando uma AIH chega
+        (sincronização com o Oracle ou `POST /aihs`), com `highCost = false`, ou por `POST /procedures`.
+        Sem paginação: devolve todos do filtro, ordenados por nome.
+      operationId: listProcedures
+      parameters:
+        - name: highCost
+          in: query
+          description: "`true` = só alto custo; `false` = só os demais."
+          schema: { type: string, enum: ['true', 'false'] }
+        - name: search
+          in: query
+          description: "Parte do nome (sem diferenciar maiúsculas e acentos). Só números/pontuação: também procura pelo código, com ou sem pontos."
+          schema: { type: string }
+      responses:
+        '200':
+          description: Procedimentos.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Procedure' } }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [Procedimentos]
+      summary: Cadastrar procedimento
+      description: |
+        Para o procedimento que ainda não chegou por nenhuma AIH. Exige `procedures.write` (TI e Acesso total).
+        O código é normalizado para `NN.NN.NN.NNN-N` (`0407030026` vira `04.07.03.002-6`). `highCost` é `false` se omitido.
+        Código já cadastrado: `409 PROCEDIMENTO_JA_CADASTRADO` (use `PATCH /procedures/{id}` para alterar).
+      operationId: createProcedure
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [procedureCode, procedure]
+              additionalProperties: false
+              properties:
+                procedureCode: { type: string, example: '04.07.03.002-6', description: "Código SIGTAP (pontos e hífen opcionais)." }
+                procedure: { type: string, maxLength: 255, example: Colecistectomia }
+                highCost: { type: boolean, default: false }
+      responses:
+        '201':
+          description: Procedimento cadastrado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Procedure' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: "`PROCEDIMENTO_JA_CADASTRADO` - já existe um procedimento com este código."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /procedures/{id}:
+    patch:
+      tags: [Procedimentos]
+      summary: Editar procedimento (nome e/ou alto custo)
+      description: |
+        Exige `procedures.write` (TI e Acesso total). O código SIGTAP não muda (é a chave usada pelas AIHs).
+        Marcar `highCost` vale na hora para as AIHs desse procedimento (o campo vem de `LEFT JOIN` pelo código).
+        Envie ao menos um campo (`422` se o corpo vier vazio).
+      operationId: updateProcedure
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                procedure: { type: string, maxLength: 255 }
+                highCost: { type: boolean }
+      responses:
+        '200':
+          description: Procedimento atualizado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Procedure' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /scheduling-items:
+    get:
+      tags: [Itens de agendamento]
+      summary: Listar itens de agendamento (exame de imagem e ambulatório)
+      description: |
+        Opções para os formulários de agendamento do front. Lê **só do PostgreSQL** (tabela `scheduling_items`), nunca do Oracle;
+        a tabela é alimentada por `POST /scheduling-items/sync`. Qualquer usuário logado consulta (como `/lookups`).
+        Sem paginação: devolve todos os itens do filtro, ordenados por nome. Por padrão só os **ativos**.
+      operationId: listSchedulingItems
+      parameters:
+        - name: type
+          in: query
+          description: "`I` = exame de imagem, `A` = ambulatório (consulta e procedimentos ambulatoriais)."
+          schema: { type: string, enum: [I, A] }
+        - name: active
+          in: query
+          description: "`true` (padrão), `false` (itens que deixaram de vir do MV) ou `all`."
+          schema: { type: string, enum: ['true', 'false', all], default: 'true' }
+        - name: search
+          in: query
+          description: "Parte do nome (sem diferenciar maiúsculas e acentos). Só números: também procura pelo código do item."
+          schema: { type: string }
+      responses:
+        '200':
+          description: Itens.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/SchedulingItem' } }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /scheduling-items/sync:
+    post:
+      tags: [Itens de agendamento]
+      summary: Sincronizar itens de agendamento do Oracle (MV) para o PostgreSQL
+      description: |
+        Executa no Oracle `SELECT CD_ITEM_AGENDAMENTO, DS_ITEM_AGENDAMENTO, TP_ITEM, SN_ATIVO FROM ITEM_AGENDAMENTO WHERE SN_ATIVO = 'S'`
+        e grava em `scheduling_items` (upsert pelo código `CD_ITEM_AGENDAMENTO`). Exige `aihs.sync` (TI e Acesso total). Idempotente.
+        - Só os tipos `I` (imagem) e `A` (ambulatório) são gravados; as outras linhas são ignoradas e contadas em `skipped`.
+        - A descrição é gravada sem espaços nas pontas.
+        - Item que estava ativo e **não veio** desta vez fica `active = false` (nunca é apagado).
+        - **Trava de segurança:** se o Oracle não devolver nenhum item válido, nada é alterado e a resposta é `502 ITENS_AGENDAMENTO_VAZIO`.
+        - Sem corpo. Fonte dos dados: Oracle, ou dados fictícios com `AIH_SYNC_SOURCE=mock`. Também roda por linha de comando: `npm run sync:items`.
+        Erros: `409 SYNC_EM_ANDAMENTO`, `502 ITENS_AGENDAMENTO_VAZIO`.
+      operationId: syncSchedulingItems
+      responses:
+        '200':
+          description: Resultado da sincronização.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      fetched: { type: integer, description: Linhas lidas do Oracle. }
+                      inserted: { type: integer }
+                      updated: { type: integer, description: Itens que já existiam (mesmo sem mudança). }
+                      deactivated: { type: integer, description: Itens ativos que não vieram do MV e foram desativados. }
+                      skipped: { type: integer, description: Linhas inválidas ou de tipo diferente de I/A. }
+                  meta:
+                    type: object
+                    properties:
+                      skippedReasons: { type: array, items: { type: string }, description: Até 50 motivos. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: "`SYNC_EM_ANDAMENTO`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '502':
+          description: "`ITENS_AGENDAMENTO_VAZIO`: o Oracle não devolveu nenhum item de tipo I ou A; nada foi alterado."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /auth/login:
     post:
       tags: [Autenticação]
@@ -1049,7 +1781,7 @@ paths:
               type: object
               required: [username, password]
               properties:
-                username: { type: string, example: maria.silva }
+                username: { type: string, example: admin }
                 password: { type: string, format: password }
       responses:
         '200':
@@ -1377,6 +2109,12 @@ components:
       required: true
       description: ID do exame.
       schema: { type: integer, minimum: 1 }
+    SurgeryIdPath:
+      name: id
+      in: path
+      required: true
+      description: ID da cirurgia.
+      schema: { type: integer, minimum: 1 }
     ConsultationIdPath:
       name: id
       in: path
@@ -1439,7 +2177,7 @@ components:
       type: object
       properties:
         id: { type: integer }
-        code: { type: string, enum: [TI, ACESSO_TOTAL, PITSTOP, CALLCENTER, NIR] }
+        code: { type: string, enum: [TI, ACESSO_TOTAL, PITSTOP, CALLCENTER, NIR, AUDITOR] }
         name: { type: string }
         description: { type: string, nullable: true }
         level: { type: integer, description: Hierarquia de gestão de usuários (TI 100, Acesso total 90, operacionais 10). }
@@ -1510,10 +2248,16 @@ components:
       enum: [Imagem, Laboratorial, outros]
     ExamStatus:
       type: string
-      enum: [Pendente, Em acompanhamento, Concluído]
+      enum: [Pendente, Agendado, Concluído]
     ConsultationStatus:
       type: string
-      enum: [Pendente, Em acompanhamento, Concluída]
+      enum: [Pendente, Agendado, Concluída]
+    SurgeryStatus:
+      type: string
+      enum: [Pendente, Agendada, Realizada, Cancelada, Remarcada]
+      description: |
+        `Pendente` liberada pelo CORE, call center ainda contatando · `Agendada` com data, hora e cirurgião ·
+        `Realizada` · `Cancelada` · `Remarcada` (a cirurgia antiga, substituída por uma nova em `POST /surgeries/{id}/reschedule`).
     ContactReason:
       type: string
       enum: [Exames, Consulta, Cirurgia, Não informado]
@@ -1553,6 +2297,61 @@ components:
               aihId: { type: string }
               from: { $ref: '#/components/schemas/AihStatus' }
               to: { $ref: '#/components/schemas/AihStatus' }
+    AihSyncRun:
+      type: object
+      properties:
+        id: { type: integer }
+        source: { type: string, enum: [agendado, intervalo, manual] }
+        job: { type: string, nullable: true, description: "Faixa(s) do agendador, ex.: `rapida`, `fora+diaria`. `null` no manual.", example: rapida }
+        from: { type: string, format: date, description: Início da janela (data de criação da AIH). }
+        to: { type: string, format: date }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time, nullable: true }
+        status: { type: string, enum: [executando, ok, erro] }
+        fetched: { type: integer, nullable: true, description: Linhas lidas do Oracle. }
+        inserted: { type: integer, nullable: true }
+        updated: { type: integer, nullable: true }
+        skipped: { type: integer, nullable: true, description: Linhas inválidas ignoradas. }
+        skippedOpen: { type: integer, nullable: true, description: AIHs ainda ABERTO no MV. }
+        error: { type: string, nullable: true }
+        triggeredBy: { type: string, nullable: true, description: Quem pediu (só manual). }
+
+    AihSyncStatus:
+      type: object
+      properties:
+        mode: { type: string, enum: [schedule, interval, manual, unavailable] }
+        stale: { type: boolean, nullable: true }
+        suspect: { type: boolean }
+        message: { type: string, nullable: true }
+        thresholdMinutes: { type: integer, nullable: true }
+        minutesSinceLastSuccess: { type: integer, nullable: true }
+        running: { type: boolean }
+        now: { type: string, format: date-time }
+        lastSuccess: { allOf: [{ $ref: '#/components/schemas/AihSyncRun' }], nullable: true }
+        lastRun: { allOf: [{ $ref: '#/components/schemas/AihSyncRun' }], nullable: true }
+        lastError: { type: string, nullable: true, description: Erro da última execução, se ela falhou. }
+
+    SchedulingItem:
+      type: object
+      description: Item de agendamento do MV (`ITEM_AGENDAMENTO`).
+      properties:
+        code: { type: integer, example: 11, description: "`CD_ITEM_AGENDAMENTO` (código no MV)." }
+        name: { type: string, example: COLONOSCOPIA, description: "`DS_ITEM_AGENDAMENTO`." }
+        type: { type: string, enum: [I, A], example: I, description: "`TP_ITEM`: `I` = imagem, `A` = ambulatório." }
+        typeLabel: { type: string, enum: [Imagem, Ambulatório], example: Imagem }
+        active: { type: boolean, description: "`false`: o item deixou de vir do MV." }
+
+    Procedure:
+      type: object
+      description: Procedimento SIGTAP (tabela `procedures_hight_cost`).
+      properties:
+        id: { type: integer, example: 3 }
+        procedureCode: { type: string, example: '04.08.04.009-0', description: "Código SIGTAP (`NN.NN.NN.NNN-N`)." }
+        procedure: { type: string, example: Artroplastia total de quadril }
+        highCost: { type: boolean, description: "`false` quando cadastrado pela AIH; quem marca é `PATCH /procedures/{id}`." }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
     Error:
       type: object
       properties:
@@ -1562,7 +2361,7 @@ components:
           properties:
             code:
               type: string
-              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AGENDAMENTO_OBRIGATORIO`, `TRANSICAO_STATUS_INVALIDA`, `AIH_FINALIZADA_NAO_DUPLICAVEL`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `LIMITE_TENTATIVAS`, `TOKEN_AUSENTE`, `TOKEN_INVALIDO`, `TOKEN_EXPIRADO`, `CREDENCIAIS_INVALIDAS`, `MUITAS_TENTATIVAS`, `USUARIO_INATIVO`, `SEM_PERMISSAO`, `HIERARQUIA_INSUFICIENTE`, `SENHA_TROCA_OBRIGATORIA`, `USUARIO_JA_EXISTE`, `ULTIMO_TI_ATIVO`, `PERFIL_TI_IMUTAVEL`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
+              description: Código estável. Ex.:`NOT_FOUND`, `ROUTE_NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `AIH_JA_EXISTE`, `AGENDAMENTO_OBRIGATORIO`, `TRANSICAO_STATUS_INVALIDA`, `AIH_FINALIZADA_NAO_DUPLICAVEL`, `AIH_URGENCIA_SOMENTE_LEITURA`, `AIH_STATUS_NAO_PERMITE_DEVOLUCAO`, `ITEM_NAO_MARCADO_PELO_PITSTOP`, `DEVOLUCAO_ABERTA_EXISTENTE`, `AIH_DUPLICADA_IRREVERSIVEL`, `AIH_JA_DUPLICADA`, `AIH_CANCELADA_NAO_DUPLICAVEL`, `USE_DUPLICATE_ENDPOINT`, `STATUS_INVALIDO_PARA_ORIGEM`, `SYNC_EM_ANDAMENTO`, `ITENS_AGENDAMENTO_VAZIO`, `LIMITE_TENTATIVAS`, `TOKEN_AUSENTE`, `TOKEN_INVALIDO`, `TOKEN_EXPIRADO`, `CREDENCIAIS_INVALIDAS`, `MUITAS_TENTATIVAS`, `USUARIO_INATIVO`, `SEM_PERMISSAO`, `HIERARQUIA_INSUFICIENTE`, `SENHA_TROCA_OBRIGATORIA`, `USUARIO_JA_EXISTE`, `ULTIMO_TI_ATIVO`, `PERFIL_TI_IMUTAVEL`, `NOT_IMPLEMENTED`, `INTERNAL_ERROR`.
             message: { type: string }
             details:
               description: Informação extra (lista de erros de validação ou objeto de contexto).
@@ -1630,7 +2429,7 @@ components:
         readOnly: { type: boolean, description: "`true` para AIH de urgência." }
         allowedNextStatuses:
           type: array
-          description: Status que o usuário pode pedir agora em `PATCH /aihs/{id}/status` (vazio para urgência e para AIH em etapa automática ou final).
+          description: "Status que o usuário logado pode pedir agora em `PATCH /aihs/{id}/status` (depende do perfil, `aihs.status` e/ou `aihs.audit`; vazio para urgência e para AIH em etapa automática ou final)."
           items: { $ref: '#/components/schemas/AihStatus' }
     AihCreate:
       type: object
@@ -1646,7 +2445,7 @@ components:
         procedure:
           type: string
           maxLength: 255
-          description: Opcional se o código existir na lista SIGTAP.
+          description: Opcional se o código já estiver cadastrado em procedimentos (`/procedures`).
         specialty: { type: string, maxLength: 120 }
         doctor: { type: string, maxLength: 200 }
         requestedAt: { type: string, format: date-time, description: ISO 8601 com fuso. }
@@ -1713,6 +2512,60 @@ components:
         specialty: { type: string, minLength: 1, maxLength: 120 }
         status: { $ref: '#/components/schemas/ConsultationStatus' }
         notes: { type: string, maxLength: 2000, nullable: true }
+    Surgery:
+      type: object
+      properties:
+        id: { type: integer }
+        aihId: { type: string, description: AIH a que a cirurgia pertence. }
+        surgicalNotice: { type: string, maxLength: 30, nullable: true, description: Aviso cirúrgico (opcional). }
+        scheduledDate: { type: string, format: date, nullable: true, description: Data da cirurgia (YYYY-MM-DD). }
+        scheduledTime: { type: string, example: '08:30', nullable: true, description: Hora da cirurgia (HH:MM, 24h). }
+        surgeon: { type: string, nullable: true, description: Cirurgião. }
+        status: { $ref: '#/components/schemas/SurgeryStatus' }
+        notes: { type: string, nullable: true }
+        scheduledBy:
+          type: object
+          nullable: true
+          description: Usuário logado que agendou (preenchido pela API; `null` enquanto `Pendente`).
+          properties:
+            id: { type: string }
+            name: { type: string }
+        rescheduledFromId: { type: integer, nullable: true, description: Cirurgia que esta substituiu (só em cirurgia criada por remarcação). }
+    SurgeryCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        surgicalNotice: { type: string, minLength: 1, maxLength: 30 }
+        scheduledDate: { type: string, format: date }
+        scheduledTime: { type: string, example: '08:30' }
+        surgeon: { type: string, minLength: 1, maxLength: 200 }
+        status:
+          type: string
+          enum: [Pendente, Agendada]
+          default: Pendente
+          description: Com `Agendada`, `scheduledDate`, `scheduledTime` e `surgeon` são obrigatórios.
+        notes: { type: string, maxLength: 2000 }
+    SurgeryUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        surgicalNotice: { type: string, minLength: 1, maxLength: 30, nullable: true }
+        scheduledDate: { type: string, format: date, nullable: true }
+        scheduledTime: { type: string, example: '08:30', nullable: true }
+        surgeon: { type: string, minLength: 1, maxLength: 200, nullable: true }
+        status: { $ref: '#/components/schemas/SurgeryStatus' }
+        notes: { type: string, maxLength: 2000, nullable: true }
+    SurgeryReschedule:
+      type: object
+      additionalProperties: false
+      required: [scheduledDate, scheduledTime]
+      properties:
+        scheduledDate: { type: string, format: date }
+        scheduledTime: { type: string, example: '10:00' }
+        surgeon: { type: string, minLength: 1, maxLength: 200, description: Omitido = mantém o cirurgião. }
+        surgicalNotice: { type: string, minLength: 1, maxLength: 30, description: Omitido = mantém o aviso cirúrgico. }
+        notes: { type: string, maxLength: 2000, description: "Vai só para a nova cirurgia (ex.: motivo da remarcação)." }
     ContactAttempt:
       type: object
       properties:
@@ -1744,6 +2597,153 @@ components:
       properties:
         outcome: { $ref: '#/components/schemas/ContactOutcome' }
         notes: { type: string, maxLength: 2000 }
+    AihStatusHistory:
+      type: object
+      properties:
+        aihId: { type: string }
+        currentStatus: { $ref: '#/components/schemas/AihStatus' }
+        periods:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/AihStatus' }
+              previousStatus: { allOf: [{ $ref: '#/components/schemas/AihStatus' }], nullable: true, description: "`null` na criação." }
+              enteredAt: { type: string, format: date-time }
+              leftAt: { type: string, format: date-time, nullable: true, description: "`null` = status atual." }
+              durationSeconds: { type: integer, description: Tempo na passagem (até agora, se for a atual). }
+              changedBy:
+                type: object
+                nullable: true
+                description: Usuário que causou a entrada neste status (`null` = sync/automático/anterior à migration 008).
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+        totalsByStatus:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/AihStatus' }
+              visits: { type: integer, description: Quantas vezes a AIH esteve neste status. }
+              totalSeconds: { type: integer }
+    StatusHistoryChangedBy:
+      type: object
+      nullable: true
+      description: Usuário logado que fez a ação (`null` = SQL manual ou registro anterior à migration 013).
+      properties:
+        id: { type: string }
+        name: { type: string }
+    ExamStatusHistory:
+      type: object
+      properties:
+        examId: { type: integer }
+        aihId: { type: string }
+        currentStatus:
+          description: Status atual do exame, ou `Removido` se ele foi apagado.
+          oneOf:
+            - { $ref: '#/components/schemas/ExamStatus' }
+            - { type: string, enum: [Removido] }
+        periods:
+          type: array
+          description: Passagens em ordem cronológica. A primeira é o lançamento.
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/ExamStatus' }
+              previousStatus: { allOf: [{ $ref: '#/components/schemas/ExamStatus' }], nullable: true, description: "`null` no lançamento." }
+              enteredAt: { type: string, format: date-time }
+              leftAt: { type: string, format: date-time, nullable: true, description: "`null` = status atual. Em exame removido, a última passagem termina em `removedAt`." }
+              durationSeconds: { type: integer, description: Tempo na passagem (até agora, se for a atual). }
+              changedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
+        totalsByStatus:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/ExamStatus' }
+              visits: { type: integer, description: Quantas vezes o exame esteve neste status. }
+              totalSeconds: { type: integer }
+        removedAt: { type: string, format: date-time, nullable: true, description: Quando o exame foi removido (`null` se ainda existe). }
+        removedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
+      example:
+        examId: 18
+        aihId: '35260000008'
+        currentStatus: Concluído
+        periods:
+          - { status: Pendente, previousStatus: null, enteredAt: '2026-12-01T13:00:00.000Z', leftAt: '2026-12-03T15:30:00.000Z', durationSeconds: 181800, changedBy: { id: '4', name: Ana (NIR) } }
+          - { status: Agendado, previousStatus: Pendente, enteredAt: '2026-12-03T15:30:00.000Z', leftAt: '2026-12-10T17:00:00.000Z', durationSeconds: 610200, changedBy: { id: '3', name: Bia (Call center) } }
+          - { status: Concluído, previousStatus: Agendado, enteredAt: '2026-12-10T17:00:00.000Z', leftAt: null, durationSeconds: 1200, changedBy: { id: '4', name: Ana (NIR) } }
+        totalsByStatus:
+          - { status: Pendente, visits: 1, totalSeconds: 181800 }
+          - { status: Agendado, visits: 1, totalSeconds: 610200 }
+          - { status: Concluído, visits: 1, totalSeconds: 1200 }
+        removedAt: null
+        removedBy: null
+    ConsultationStatusHistory:
+      type: object
+      properties:
+        consultationId: { type: integer }
+        aihId: { type: string }
+        currentStatus:
+          description: Status atual da consulta, ou `Removido` se ela foi apagada.
+          oneOf:
+            - { $ref: '#/components/schemas/ConsultationStatus' }
+            - { type: string, enum: [Removido] }
+        periods:
+          type: array
+          description: Passagens em ordem cronológica. A primeira é o lançamento.
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/ConsultationStatus' }
+              previousStatus: { allOf: [{ $ref: '#/components/schemas/ConsultationStatus' }], nullable: true, description: "`null` no lançamento." }
+              enteredAt: { type: string, format: date-time }
+              leftAt: { type: string, format: date-time, nullable: true, description: "`null` = status atual. Em consulta removida, a última passagem termina em `removedAt`." }
+              durationSeconds: { type: integer, description: Tempo na passagem (até agora, se for a atual). }
+              changedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
+        totalsByStatus:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/ConsultationStatus' }
+              visits: { type: integer, description: Quantas vezes a consulta esteve neste status. }
+              totalSeconds: { type: integer }
+        removedAt: { type: string, format: date-time, nullable: true, description: Quando a consulta foi removida (`null` se ainda existe). }
+        removedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
+    SurgeryStatusHistory:
+      type: object
+      properties:
+        surgeryId: { type: integer }
+        aihId: { type: string }
+        currentStatus:
+          description: Status atual da cirurgia, ou `Removido` se a linha foi apagada (só por SQL).
+          oneOf:
+            - { $ref: '#/components/schemas/SurgeryStatus' }
+            - { type: string, enum: [Removido] }
+        periods:
+          type: array
+          description: Passagens em ordem cronológica. A primeira é o lançamento.
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/SurgeryStatus' }
+              previousStatus: { allOf: [{ $ref: '#/components/schemas/SurgeryStatus' }], nullable: true, description: "`null` no lançamento." }
+              enteredAt: { type: string, format: date-time }
+              leftAt: { type: string, format: date-time, nullable: true, description: "`null` = status atual (ou final: Realizada, Cancelada, Remarcada)." }
+              durationSeconds: { type: integer, description: Tempo na passagem (até agora, se for a atual). }
+              changedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
+        totalsByStatus:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/SurgeryStatus' }
+              visits: { type: integer, description: Quantas vezes a cirurgia esteve neste status. }
+              totalSeconds: { type: integer }
+        removedAt: { type: string, format: date-time, nullable: true, description: Quando a linha foi apagada (`null` se ainda existe). }
+        removedBy: { $ref: '#/components/schemas/StatusHistoryChangedBy' }
     Checklist:
       type: object
       description: Checklist (pit-stop) da AIH. Um por AIH.
@@ -1751,15 +2751,73 @@ components:
         id: { type: integer }
         aihId: { type: string }
         requiredField: { type: boolean, description: Campos obrigatórios da AIH preenchidos. }
-        requiredFieldObs: { type: string, maxLength: 255 }
         field22: { type: boolean, description: Campo 22. }
-        field22Obs: { type: string, maxLength: 255 }
         opme: { type: boolean, description: OPME. }
-        opmeObs: { type: string, maxLength: 255 }
         personalDocument: { type: boolean, description: Documento pessoal. }
-        personalDocumentObs: { type: string, maxLength: 255 }
+        generalObsNir: { type: string, maxLength: 255, default: '' }
+        generalObsPitStop: { type: string, maxLength: 255, default: '' }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    ChecklistDetail:
+      description: Checklist com a devolução aberta, se houver (resposta de `GET /aihs/{id}/checklist`).
+      allOf:
+        - $ref: '#/components/schemas/Checklist'
+        - type: object
+          properties:
+            pendingReturn:
+              nullable: true
+              description: Devolução aberta feita pelo NIR (`resolvedAt` nulo), ou `null` quando não há.
+              allOf:
+                - $ref: '#/components/schemas/ChecklistReturn'
+    ChecklistItemName:
+      type: string
+      enum: [requiredField, field22, opme, personalDocument]
+      description: Item do checklist do PIT STOP.
+    ChecklistReturn:
+      type: object
+      description: Uma rodada de devolução do checklist ao PIT STOP pelo NIR. Nunca é apagada nem sobrescrita.
+      properties:
+        id: { type: integer, example: 1 }
+        aihId: { type: string, example: '35260000002' }
+        returnedAt: { type: string, format: date-time, description: Gerado pelo servidor. }
+        returnedBy:
+          type: object
+          nullable: true
+          description: Usuário logado que devolveu.
+          properties:
+            id: { type: string, example: '5' }
+            name: { type: string }
+        reason: { type: string, nullable: true, maxLength: 500, description: Motivo geral (opcional). }
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Preenchido quando o PIT STOP reenvia os quatro itens como `true`. Nulo = devolução aberta.
+        items:
+          type: array
+          description: Itens devolvidos, na ordem do checklist.
+          items:
+            type: object
+            properties:
+              item: { $ref: '#/components/schemas/ChecklistItemName' }
+              note: { type: string, nullable: true, maxLength: 255, description: Observação do NIR sobre o item. }
+    ChecklistReturnCreate:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        reason: { type: string, maxLength: 500, description: Motivo geral (opcional). }
+        items:
+          type: array
+          minItems: 1
+          description: Itens incorretos. Sem repetição e cada um precisa estar `true` no checklist atual.
+          items:
+            type: object
+            additionalProperties: false
+            required: [item]
+            properties:
+              item: { $ref: '#/components/schemas/ChecklistItemName' }
+              note: { type: string, maxLength: 255, description: Observação do item (opcional). }
     ChecklistPut:
       type: object
       additionalProperties: false
@@ -1768,11 +2826,8 @@ components:
         requiredField: { type: boolean }
         requiredFieldObs: { type: string, maxLength: 255, default: '' }
         field22: { type: boolean }
-        field22Obs: { type: string, maxLength: 255, default: '' }
         opme: { type: boolean }
-        opmeObs: { type: string, maxLength: 255, default: '' }
         personalDocument: { type: boolean }
-        personalDocumentObs: { type: string, maxLength: 255, default: '' }
     ContactLimit:
       type: object
       properties:

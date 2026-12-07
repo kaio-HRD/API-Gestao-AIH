@@ -1,0 +1,8 @@
+# Segredos e arquivos locais: nunca devem entrar na imagem (o Dockerfile faz COPY . .)
+.env
+.env.*
+!.env.example
+node_modules
+.git
+npm-debug.log*
+*.log

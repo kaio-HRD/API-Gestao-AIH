@@ -1,0 +1,79 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gestao-aih-local
+    restart: unless-stopped
+
+    ports:
+      - "5500:3000"
+
+    environment:
+      TZ: America/Campo_Grande
+      NODE_ENV: development
+      PORT: 3000
+
+      # Auth
+      JWT_SECRET: ${JWT_SECRET:-troque-este-segredo-local-com-no-minimo-32-caracteres}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+
+      # Aplicação
+      REPOSITORY: ${REPOSITORY:-postgres}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+
+      # Postgres (host = nome do serviço, não localhost)
+      DATABASE_URL: postgres://${POSTGRES_USER:-nir}:${POSTGRES_PASSWORD:-nir}@db:5432/${POSTGRES_DB:-nir}
+
+      # Oracle
+      LD_LIBRARY_PATH: /opt/oracle/instantclient
+      ORACLE_USER: ${ORACLE_USER}
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD}
+      ORACLE_CONNECT_STRING: ${ORACLE_CONNECT_STRING}
+      ORACLE_CALL_TIMEOUT_MS: ${ORACLE_CALL_TIMEOUT_MS:-60000}
+      ORACLE_CLIENT_LIB_DIR: ${ORACLE_CLIENT_LIB_DIR:-/opt/oracle/instantclient}
+
+      AIH_SYNC_SCHEDULE: ${AIH_SYNC_SCHEDULE:-false}
+      AIH_SYNC_TZ: ${AIH_SYNC_TZ:-America/Campo_Grande}
+      AIH_SYNC_SOURCE: ${AIH_SYNC_SOURCE:-oracle}
+
+    volumes:
+      - ./data:/app/data
+      - ./saida:/app/saida
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    networks:
+      - app-network
+
+  db:
+    image: postgres:16-alpine
+    container_name: nir-postgres-local
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nir}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nir}
+      POSTGRES_DB: ${POSTGRES_DB:-nir}
+      TZ: America/Campo_Grande
+    ports:
+      - "5432:5432"
+    volumes:
+      - nir_pgdata_local:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      # - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nir} -d ${POSTGRES_DB:-nir}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+volumes:
+  nir_pgdata_local:
+
+networks:
+  app-network:
+    driver: bridge

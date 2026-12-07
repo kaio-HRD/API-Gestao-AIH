@@ -18,7 +18,7 @@ const TABLES = [
   { table: 'exams', rows: seed.exams, cols: { id: 'id', aih_id: 'aihId', name: 'name', category: 'category', status: 'status', scheduled_at: 'scheduledAt', notes: 'notes' }, serial: true },
   { table: 'consultations', rows: seed.consultations, cols: { id: 'id', aih_id: 'aihId', specialty: 'specialty', status: 'status', scheduled_at: 'scheduledAt', notes: 'notes' }, serial: true },
   { table: 'contact_attempts', rows: seed.contacts, cols: { id: 'id', aih_id: 'aihId', reason: 'reason', outcome: 'outcome', notes: 'notes', created_at: 'createdAt' }, serial: true },
-  { table: 'checklist_aihs', rows: seed.checklists, cols: { id: 'id', aih_id: 'aihId', required_fild: 'requiredField', required_fild_obs: 'requiredFieldObs', fild_22: 'field22', fild_22_obs: 'field22Obs', opme: 'opme', opme_obs: 'opmeObs', personal_document: 'personalDocument', personal_document_obs: 'personalDocumentObs', created_at: 'createdAt' }, serial: true },
+  { table: 'checklist_aihs', rows: seed.checklists, cols: { id: 'id', aih_id: 'aihId', required_field: 'requiredField', field_22: 'field22', opme: 'opme', personal_document: 'personalDocument', general_obs_nir: 'generalObsNir', general_obs_pit_stop: 'generalObsPitStop', created_at: 'createdAt' }, serial: true },
 ];
 
 let sql = '-- GERADO por `npm run db:seed-sql` a partir de src/repositories/memory/seed.js. Não edite à mão.\n-- Dados fictícios.\n\nBEGIN;\n\n';

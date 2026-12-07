@@ -3,7 +3,7 @@
  * O mesmo conteúdo é exportado para db/seed.sql por `npm run db:seed-sql`.
  */
 const {
-  AIH_STATUS, ORIGIN, EXAM_CATEGORY, EXAM_STATUS, CONSULTATION_STATUS, CONTACT_REASON, CONTACT_OUTCOME, PROCEDURES,
+  AIH_STATUS, ORIGIN, EXAM_CATEGORY, EXAM_STATUS, CONSULTATION_STATUS, CONTACT_REASON, CONTACT_OUTCOME,
 } = require('../../constants');
 
 const patients = [
@@ -46,9 +46,9 @@ const exams = [
   { id: 5, aihId: '35260000003', name: 'Radiografia de quadril', category: EXAM_CATEGORY.IMAGEM, status: EXAM_STATUS.CONCLUIDO, scheduledAt: '2026-11-20T12:00:00.000Z', notes: null },
   { id: 6, aihId: '35260000003', name: 'Coagulograma', category: EXAM_CATEGORY.LABORATORIAL, status: EXAM_STATUS.CONCLUIDO, scheduledAt: '2026-11-20T12:00:00.000Z', notes: null },
   { id: 7, aihId: '35260000004', name: 'Biometria ocular', category: EXAM_CATEGORY.IMAGEM, status: EXAM_STATUS.CONCLUIDO, scheduledAt: '2026-11-20T12:00:00.000Z', notes: null },
-  { id: 8, aihId: '35260000005', name: 'Papanicolau', category: EXAM_CATEGORY.LABORATORIAL, status: EXAM_STATUS.EM_ACOMPANHAMENTO, scheduledAt: '2026-12-02T12:00:00.000Z', notes: 'Aguardando laudo do laboratório' },
+  { id: 8, aihId: '35260000005', name: 'Papanicolau', category: EXAM_CATEGORY.LABORATORIAL, status: EXAM_STATUS.AGENDADO, scheduledAt: '2026-12-02T12:00:00.000Z', notes: 'Aguardando laudo do laboratório' },
   { id: 9, aihId: '35260000006', name: 'Eletrocardiograma', category: EXAM_CATEGORY.IMAGEM, status: EXAM_STATUS.CONCLUIDO, scheduledAt: '2026-11-20T12:00:00.000Z', notes: null },
-  { id: 10, aihId: '35260000008', name: 'Audiometria', category: EXAM_CATEGORY.NAO_CLASSIFICADO, status: EXAM_STATUS.PENDENTE, scheduledAt: '2026-12-07T12:00:00.000Z', notes: null },
+  { id: 10, aihId: '35260000008', name: 'Audiometria', category: EXAM_CATEGORY.OUTROS, status: EXAM_STATUS.PENDENTE, scheduledAt: '2026-12-07T12:00:00.000Z', notes: null },
   { id: 11, aihId: '35260000009', name: 'Ressonância magnética de pelve', category: EXAM_CATEGORY.IMAGEM, status: EXAM_STATUS.PENDENTE, scheduledAt: null, notes: 'AIH cancelada: não entra no dashboard' },
 ];
 
@@ -56,7 +56,7 @@ const consultations = [
   { id: 1, aihId: '35260000001', specialty: 'Anestesiologia', status: CONSULTATION_STATUS.PENDENTE, scheduledAt: null, notes: null },
   { id: 2, aihId: '35260000002', specialty: 'Cardiologia', status: CONSULTATION_STATUS.PENDENTE, scheduledAt: null, notes: 'Risco cirúrgico' },
   { id: 3, aihId: '35260000003', specialty: 'Anestesiologia', status: CONSULTATION_STATUS.CONCLUIDA, scheduledAt: '2026-11-22', notes: null },
-  { id: 4, aihId: '35260000004', specialty: 'Oftalmologia', status: CONSULTATION_STATUS.EM_ACOMPANHAMENTO, scheduledAt: '2026-11-22', notes: null },
+  { id: 4, aihId: '35260000004', specialty: 'Oftalmologia', status: CONSULTATION_STATUS.AGENDADO, scheduledAt: '2026-11-22', notes: null },
   { id: 5, aihId: '35260000005', specialty: 'Ginecologia', status: CONSULTATION_STATUS.CONCLUIDA, scheduledAt: '2026-11-22', notes: null },
   { id: 6, aihId: '35260000008', specialty: 'Anestesiologia', status: CONSULTATION_STATUS.CONCLUIDA, scheduledAt: '2026-11-22', notes: null },
 ];
@@ -75,15 +75,36 @@ const contacts = [
 const checklists = [
   {
     id: 1, aihId: '35260000003',
-    requiredField: true, requiredFieldObs: '',
-    field22: true, field22Obs: '',
-    opme: true, opmeObs: 'Prótese cimentada; orçamento anexado',
-    personalDocument: false, personalDocumentObs: 'Falta cópia do cartão SUS',
+    requiredField: true, 
+    field22: true, 
+    opme: true, 
+    personalDocument: false, 
+    generalObsNir: '', 
+    generalObsPitStop: 'Falta cópia do cartão SUS', 
     createdAt: '2026-11-10T12:00:00.000Z', updatedAt: '2026-11-10T12:00:00.000Z',
   },
 ];
 
-// Tabela procedures_hight_cost (código SIGTAP -> flag de alto custo)
-const procedures = PROCEDURES.map((p) => ({ procedureCode: p.code, procedure: p.name, highCost: p.highCost }));
+// Tabela procedures_hight_cost (código SIGTAP -> flag de alto custo).
+// SÓ DADOS DE EXEMPLO do modo memory e do db/seed.sql de desenvolvimento (as AIHs fictícias acima usam estes códigos).
+// Em produção a tabela nasce vazia e é alimentada pelas AIHs e por POST /procedures; nada daqui é regra do sistema.
+const procedures = [
+  { procedureCode: '04.07.03.002-6', procedure: 'Colecistectomia', highCost: false },
+  { procedureCode: '04.07.04.010-0', procedure: 'Herniorrafia inguinal', highCost: false },
+  { procedureCode: '04.08.04.009-0', procedure: 'Artroplastia total de quadril', highCost: true },
+  { procedureCode: '04.05.05.037-0', procedure: 'Facoemulsificação com implante de lente intraocular', highCost: false },
+  { procedureCode: '04.09.06.013-2', procedure: 'Histerectomia total', highCost: false },
+  { procedureCode: '04.06.01.064-0', procedure: 'Revascularização do miocárdio', highCost: true },
+  { procedureCode: '04.04.01.048-2', procedure: 'Amigdalectomia', highCost: false },
+  { procedureCode: '04.09.01.023-6', procedure: 'Prostatectomia', highCost: false },
+];
 
-module.exports = { patients, procedures, aihs, exams, consultations, contacts, checklists };
+// Itens de agendamento (no Postgres: tabela scheduling_items, alimentada pelo sync do Oracle).
+// O seed é pequeno de propósito: o sync (mock) insere os demais, atualiza o 3 e o 11 e desativa o 99.
+const schedulingItems = [
+  { code: 3, name: 'CONSULTA CLINICO GERAL', type: 'A', active: true },
+  { code: 11, name: 'COLONOSCOPIA', type: 'I', active: true },
+  { code: 99, name: 'ITEM ANTIGO REMOVIDO DO MV', type: 'A', active: true },
+];
+
+module.exports = { patients, procedures, aihs, exams, consultations, contacts, checklists, schedulingItems };
